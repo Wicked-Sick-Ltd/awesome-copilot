@@ -122,6 +122,12 @@ NAMECHEAP_API_KEY_SOURCE="secret-tool"
 
 `NAMECHEAP_API_USER` and `NAMECHEAP_API_KEY` environment variables take precedence. A legacy config file that still contains `NAMECHEAP_API_KEY` is still read so existing setups keep working. On a machine with no keyring, export those two variables instead of expecting `setup` to save the key.
 
+Credential regression checks are in [`namecheap_test.py`](namecheap_test.py). From this skill folder, run:
+
+```bash
+python3 namecheap_test.py
+```
+
 ## Supported Record Types
 
 A, AAAA, CNAME, MX, MXE, TXT, URL, URL301, FRAME

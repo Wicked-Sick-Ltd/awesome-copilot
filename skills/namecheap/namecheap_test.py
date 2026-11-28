@@ -65,6 +65,37 @@ class CredentialStorageTest(unittest.TestCase):
         self.assertEqual(self.secrets["alice"], secret)
         self.assertEqual(self.mod.load_config(), ("alice", secret))
 
+    def test_failed_config_replace_keeps_the_legacy_file(self):
+        path = Path(self.mod.CONFIG_FILE)
+        original = 'NAMECHEAP_API_USER="bob"\nNAMECHEAP_API_KEY="legacy-key"\n'
+        path.write_text(original, encoding="utf-8")
+        replace = self.mod.os.replace
+
+        def boom(src, dst):
+            raise OSError("replace failed")
+
+        self.mod.os.replace = boom
+        try:
+            self.assertFalse(self.mod.save_config("alice", "new-key"))
+        finally:
+            self.mod.os.replace = replace
+        self.assertEqual(path.read_text(encoding="utf-8"), original)
+        self.assertFalse(path.is_symlink())
+
+    def test_symlink_config_target_is_not_truncated(self):
+        real = Path(self.tmp.name) / "real-config"
+        original = 'NAMECHEAP_API_USER="bob"\nNAMECHEAP_API_KEY="legacy-key"\n'
+        real.write_text(original, encoding="utf-8")
+        link = Path(self.mod.CONFIG_FILE)
+        try:
+            link.symlink_to(real)
+        except OSError:
+            self.skipTest("symlinks are not available")
+        self.assertTrue(self.mod.save_config("alice", "new-key"))
+        self.assertEqual(real.read_text(encoding="utf-8"), original)
+        self.assertFalse(link.is_symlink())
+        self.assertNotIn("new-key", real.read_text(encoding="utf-8"))
+
     def test_legacy_file_still_loads_and_failed_store_keeps_it(self):
         path = Path(self.mod.CONFIG_FILE)
         path.write_text(

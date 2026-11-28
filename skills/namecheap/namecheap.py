@@ -20,6 +20,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -141,22 +142,33 @@ def check_credentials():
 
 
 def _write_private(path, text):
-    """Create or replace ``path`` as mode 0600, then write ``text``."""
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
-    if nofollow:
-        flags |= nofollow
-    fd = os.open(path, flags, 0o600)
+    """Replace ``path`` with ``text`` at mode 0600 without truncating it first.
+
+    The new contents are written to a temporary file in the same directory and
+    then renamed into place. A failure leaves the existing file unchanged,
+    including when ``path`` is a symlink.
+    """
+    directory = os.path.dirname(os.path.abspath(path)) or "."
+    fd, tmp_path = tempfile.mkstemp(prefix=".namecheap-", dir=directory)
     try:
         if hasattr(os, "fchmod"):
             os.fchmod(fd, 0o600)
-    except OSError:
-        os.close(fd)
-        raise
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(text)
-    if not hasattr(os, "fchmod"):
-        os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = None
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, stat.S_IRUSR | stat.S_IWUSR)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def _write_user_config(api_user, source):
@@ -479,7 +491,10 @@ def save_config(api_user, api_key):
     source = _store_secret(api_user, api_key)
     if not isinstance(source, str) or not source:
         return False
-    _write_user_config(api_user, source)
+    try:
+        _write_user_config(api_user, source)
+    except OSError:
+        return False
     return True
 
 
@@ -619,7 +634,8 @@ def cmd_setup(_args):
         success(f"Username saved to {CONFIG_FILE} (mode 600).")
         success("API key stored in the system keyring.")
     else:
-        warn("The API key was not saved. It was not written to disk.")
+        warn("Credentials were not fully saved. An existing config file was left unchanged.")
+        print("The API key was not written to the config file.")
         print("Export NAMECHEAP_API_USER and NAMECHEAP_API_KEY to use the CLI from a new shell.")
         print("Install secret-tool (libsecret-tools) or the Python 'keyring' package, then run setup again.")
     print("\nTesting API connection...")
