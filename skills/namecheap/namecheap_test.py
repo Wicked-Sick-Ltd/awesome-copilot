@@ -30,11 +30,13 @@ class CredentialStorageTest(unittest.TestCase):
         self.secrets = {}
         self.real_store = self.mod._store_secret
 
+        self.real_load = self.mod._load_secret
+
         def store(account, secret):
             self.secrets[account] = secret
-            return True
+            return self.mod.SOURCE_SECRET_TOOL
 
-        def load(account):
+        def load(account, source=None):
             return self.secrets.get(account)
 
         self.mod._store_secret = store
@@ -57,7 +59,7 @@ class CredentialStorageTest(unittest.TestCase):
         text = Path(self.mod.CONFIG_FILE).read_text(encoding="utf-8")
         self.assertNotIn(secret, text)
         self.assertIn('NAMECHEAP_API_USER="alice"', text)
-        self.assertIn('NAMECHEAP_API_KEY_SOURCE="keyring"', text)
+        self.assertIn('NAMECHEAP_API_KEY_SOURCE="secret-tool"', text)
         mode = stat.S_IMODE(os.stat(self.mod.CONFIG_FILE).st_mode)
         self.assertEqual(mode, 0o600)
         self.assertEqual(self.secrets["alice"], secret)
@@ -118,10 +120,34 @@ class CredentialStorageTest(unittest.TestCase):
         finally:
             self.mod.shutil.which = original_which
             self.mod.subprocess.run = original_run
-        self.assertGreaterEqual(len(calls), 1)
+        self.assertEqual([args[1] for args, _kwargs in calls], ["store"])
         for args, kwargs in calls:
             self.assertNotIn("hidden-key", " ".join(args))
+            self.assertNotIn("clear", args)
         self.assertEqual(calls[-1][1]["input"], b"hidden-key")
+
+    def test_secret_tool_failure_does_not_clear_the_previous_key(self):
+        calls = []
+
+        def fake_run(args, **kwargs):
+            calls.append(list(args))
+
+            class Proc:
+                returncode = 1
+                stdout = b""
+
+            return Proc()
+
+        original_which = self.mod.shutil.which
+        original_run = self.mod.subprocess.run
+        self.mod.shutil.which = lambda name: "/usr/bin/secret-tool"
+        self.mod.subprocess.run = fake_run
+        try:
+            self.assertFalse(self.mod._linux_store("alice", "hidden-key"))
+        finally:
+            self.mod.shutil.which = original_which
+            self.mod.subprocess.run = original_run
+        self.assertEqual([args[1] for args in calls], ["store"])
 
     def test_keyring_module_failure_uses_the_platform_backend(self):
         def boom(account, secret):
@@ -140,8 +166,93 @@ class CredentialStorageTest(unittest.TestCase):
             self.mod._windows_store = backend
         else:
             self.mod._linux_store = backend
-        self.assertTrue(self.real_store("alice", "hidden-key"))
+        self.assertEqual(self.real_store("alice", "hidden-key"), self.mod._platform_source())
         self.assertEqual(seen, [("alice", "hidden-key")])
+
+    def test_plaintext_keyring_backend_is_rejected(self):
+        class PlaintextKeyring:
+            def set_password(self, service, username, password):
+                raise AssertionError("plaintext backend was used")
+
+        class SecretServiceKeyring:
+            pass
+
+        PlaintextKeyring.__module__ = "keyrings.alt.file"
+        SecretServiceKeyring.__module__ = "keyring.backends.SecretService"
+        plain = PlaintextKeyring()
+        trusted = SecretServiceKeyring()
+        self.assertFalse(self.mod._keyring_backend_is_trusted(plain))
+        self.assertTrue(self.mod._keyring_backend_is_trusted(trusted))
+
+        class Chainer:
+            backends = [plain, trusted]
+
+        self.assertIs(self.mod._select_trusted_keyring_backend(Chainer()), trusted)
+        self.assertIsNone(self.mod._select_trusted_keyring_backend(plain))
+
+        self.mod._trusted_keyring_backend = lambda: None
+        seen = []
+
+        def backend(account, secret):
+            seen.append(secret)
+            return True
+
+        if sys.platform == "darwin":
+            self.mod._macos_store = backend
+        elif sys.platform == "win32":
+            self.mod._windows_store = backend
+        else:
+            self.mod._linux_store = backend
+        self.assertEqual(self.real_store("alice", "hidden-key"), self.mod._platform_source())
+        self.assertEqual(seen, ["hidden-key"])
+
+    def test_load_uses_the_backend_that_accepted_the_write(self):
+        calls = []
+
+        def module_load(account):
+            calls.append("module")
+            return "stale-module-key"
+
+        def linux_load(account):
+            calls.append("linux")
+            return "native-key"
+
+        self.mod._keyring_module_load = module_load
+        self.mod._linux_load = linux_load
+        self.assertEqual(
+            self.real_load("alice", self.mod.SOURCE_SECRET_TOOL),
+            "native-key",
+        )
+        self.assertEqual(calls, ["linux"])
+
+    def test_macos_update_keeps_the_existing_item(self):
+        calls = []
+
+        class Security:
+            def SecKeychainItemModifyAttributesAndData(self, item, attrs, length, data):
+                calls.append(("modify", item, data))
+                return 1
+
+            def SecKeychainAddGenericPassword(self, *args):
+                calls.append(("add", args))
+                return 0
+
+            def SecKeychainItemDelete(self, item):
+                calls.append(("delete", item))
+                return 0
+
+        released = []
+        updated = self.mod._macos_write(
+            Security(), "alice", "new-key", "existing-item", released.append,
+        )
+        self.assertFalse(updated)
+        self.assertEqual([name for name, *_rest in calls], ["modify"])
+        self.assertEqual(released, ["existing-item"])
+        added = self.mod._macos_write(
+            Security(), "alice", "new-key", None, released.append,
+        )
+        self.assertTrue(added)
+        self.assertEqual([name for name, *_rest in calls], ["modify", "add"])
 
     def test_empty_credentials_are_not_stored(self):
         real_store = _load_module()._store_secret

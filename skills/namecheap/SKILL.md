@@ -111,12 +111,14 @@ python3 namecheap.py domains.ns.update --domain example.com --nameserver ns1.exa
 
 ## Credential Storage
 
-`setup` writes only the user name to `~/.namecheap-api` (mode `600`) and stores the API key in the system keyring (the Python `keyring` package when it is installed, otherwise macOS Keychain, Windows Credential Manager, or `secret-tool` on Linux). The key is read from the keyring when a command runs. It is not written to the config file.
+`setup` writes only the user name to `~/.namecheap-api` (mode `600`) and stores the API key in an OS keyring. The Python `keyring` package is used only when its active backend is an OS store such as Secret Service, Keychain, or Credential Manager. A plaintext file backend is skipped. Otherwise setup uses macOS Keychain, Windows Credential Manager, or `secret-tool`. Later commands read the key from the backend named in the config file. The key is not written to that file.
 
 ```bash
 NAMECHEAP_API_USER="username"
-NAMECHEAP_API_KEY_SOURCE="keyring"
+NAMECHEAP_API_KEY_SOURCE="secret-tool"
 ```
+
+`NAMECHEAP_API_KEY_SOURCE` names the backend that accepted the key: `keyring-module`, `secret-tool`, `macos-keychain`, or `windows-credential-manager`. A plaintext file backend from the `keyring` package is not used.
 
 `NAMECHEAP_API_USER` and `NAMECHEAP_API_KEY` environment variables take precedence. A legacy config file that still contains `NAMECHEAP_API_KEY` is still read so existing setups keep working. On a machine with no keyring, export those two variables instead of expecting `setup` to save the key.
 
