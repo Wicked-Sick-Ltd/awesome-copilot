@@ -1,25 +1,26 @@
 #!/usr/bin/env python3
 """Namecheap API CLI wrapper for DNS management.
 
-Uses the Python standard library. The optional ``keyring`` package is used when
-it is installed; nothing is required from pip.
-
-The API username may be stored in ``~/.namecheap-api`` (mode ``0600``). The API
-key is never written to that file or any other file. It is read from the
-``NAMECHEAP_API_KEY`` environment variable, or from an OS keyring backend
-(macOS Keychain, Windows Credential Manager, Secret Service, or KWallet)
-when ``keyring`` resolves to one. Plaintext file backends are not used.
-Credentials are never passed on the command line, so
-they cannot leak via ``ps`` or shell history.
+Uses the Python standard library. The API key is read from the environment or
+the system keyring when a command runs; it is not written to ``~/.namecheap-api``.
+That file stores the user name only and is created mode 0600. The optional
+third-party ``keyring`` package is used when it is already installed. Credentials
+are never passed on the command line, so they cannot leak via ``ps`` or shell
+history. A legacy config file that still contains ``NAMECHEAP_API_KEY`` is
+still accepted.
 """
 
 import argparse
+import ctypes
 import getpass
 import json
 import os
 import re
+import shutil
 import stat
+import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -27,6 +28,18 @@ import xml.etree.ElementTree as ET
 
 API_URL = "https://api.namecheap.com/xml.response"
 CONFIG_FILE = os.path.join(os.path.expanduser("~"), ".namecheap-api")
+KEYRING_SERVICE = "namecheap-api"
+SOURCE_KEYRING_MODULE = "keyring-module"
+SOURCE_SECRET_TOOL = "secret-tool"
+SOURCE_MACOS = "macos-keychain"
+SOURCE_WINDOWS = "windows-credential-manager"
+_TRUSTED_KEYRING_MODULES = (
+    "keyring.backends.macOS",
+    "keyring.backends.Windows",
+    "keyring.backends.SecretService",
+    "keyring.backends.libsecret",
+    "keyring.backends.kwallet",
+)
 
 # Known multi-part (second-level) public suffixes. Best-effort list, not a full
 # public-suffix database. For unlisted suffixes the domain is split on the last
@@ -82,122 +95,33 @@ class NamecheapError(Exception):
 
 # --- Configuration --------------------------------------------------------
 
-_KEYRING_SERVICE = "namecheap-api"
-# OS stores only. File and fail backends (including keyrings.alt plaintext)
-# are rejected even when a Chainer lists them first.
-_SECURE_KEYRING_TYPES = frozenset({
-    "keyring.backends.macOS.Keyring",
-    "keyring.backends.Windows.WinVaultKeyring",
-    "keyring.backends.SecretService.Keyring",
-    "keyring.backends.kwallet.DBusKeyring",
-})
-
-
-def _read_config_file():
-    """Return the username file as a dict. Does not treat any value as a secret."""
+def _read_config_values():
+    """Parse ``~/.namecheap-api`` without creating it."""
     if not os.path.isfile(CONFIG_FILE):
         return {}
-    try:
-        with open(CONFIG_FILE, "r", encoding="utf-8") as fh:
-            content = fh.read()
-    except (OSError, UnicodeError):
-        warn("Could not read ~/.namecheap-api; ignoring it.")
-        return {}
+    with open(CONFIG_FILE, "r", encoding="utf-8") as fh:
+        content = fh.read()
     # File uses shell-style KEY="value" lines for backward compatibility.
     pattern = re.compile(r'^\s*([A-Z_]+)\s*=\s*"?([^"\n]*)"?\s*$', re.MULTILINE)
     return {m.group(1): m.group(2) for m in pattern.finditer(content)}
 
 
-def _keyring_qualname(backend):
-    return f"{type(backend).__module__}.{type(backend).__name__}"
-
-
-def _secure_keyrings():
-    """Return OS keyring backends in priority order, skipping file/fail backends."""
-    try:
-        import keyring
-    except ImportError:
-        return []
-    try:
-        backend = keyring.get_keyring()
-    except Exception:
-        return []
-    candidates = list(getattr(backend, "backends", None) or [backend])
-    return [
-        candidate for candidate in candidates
-        if _keyring_qualname(candidate) in _SECURE_KEYRING_TYPES
-    ]
-
-
-def _keyring_get(account):
-    """Return the API key from the first OS keyring that has one."""
-    if not account:
-        return None
-    for backend in _secure_keyrings():
-        try:
-            secret = backend.get_password(_KEYRING_SERVICE, account) or None
-        except Exception:
-            continue
-        if secret:
-            return secret
-    return None
-
-
-def _keyring_set(account, api_key):
-    """Store the API key where a later lookup will actually find it.
-
-    If a trusted backend already returns a key, only that backend is updated.
-    Writing a replacement into a later backend would leave lookup returning
-    the old key. When nothing is stored yet, the first backend that accepts
-    the write is used, and success requires lookup to return the same value.
-    """
-    if not account or not api_key:
-        return False
-    backends = _secure_keyrings()
-    for backend in backends:
-        try:
-            existing = backend.get_password(_KEYRING_SERVICE, account) or None
-        except Exception:
-            continue
-        if not existing:
-            continue
-        try:
-            backend.set_password(_KEYRING_SERVICE, account, api_key)
-        except Exception:
-            return False
-        return _keyring_get(account) == api_key
-    for backend in backends:
-        try:
-            backend.set_password(_KEYRING_SERVICE, account, api_key)
-        except Exception:
-            continue
-        return _keyring_get(account) == api_key
-    return False
-
-
 def load_config():
     """Return (api_user, api_key).
 
-    Environment variables win and are used without opening the config file.
-    Otherwise the username comes from ``~/.namecheap-api`` and the API key
-    comes from an OS keyring backend. A key left in the username file by an
-    older version is ignored.
+    Environment variables win. Otherwise the user name comes from the config
+    file and the API key comes from a legacy file entry or the system keyring.
     """
     api_user = os.environ.get("NAMECHEAP_API_USER")
     api_key = os.environ.get("NAMECHEAP_API_KEY")
     if api_user and api_key:
         return api_user, api_key
-    values = _read_config_file()
+
+    values = _read_config_values()
     api_user = api_user or values.get("NAMECHEAP_API_USER")
-    if values.get("NAMECHEAP_API_KEY"):
-        warn(
-            "Ignoring NAMECHEAP_API_KEY in ~/.namecheap-api. "
-            "The API key is not read from disk. Set NAMECHEAP_API_KEY with "
-            "`read -rs` in bash, or install keyring with an OS backend and "
-            "run setup again, then delete that line from the file."
-        )
-    if not api_key:
-        api_key = _keyring_get(api_user)
+    api_key = api_key or values.get("NAMECHEAP_API_KEY")
+    if not api_key and api_user:
+        api_key = _load_secret(api_user, values.get("NAMECHEAP_API_KEY_SOURCE"))
     return api_user, api_key
 
 
@@ -206,8 +130,8 @@ def check_credentials():
     if not api_user or not api_key:
         err("Namecheap API credentials not configured.")
         print()
-        print("Run 'python3 namecheap.py setup' to store your username.")
-        print("Export NAMECHEAP_API_KEY in your shell. The API key is never written to disk.")
+        print("Run 'python3 namecheap.py setup' to store the API key in the system keyring,")
+        print("or set NAMECHEAP_API_USER and NAMECHEAP_API_KEY in the environment.")
         print()
         print("You need:")
         print("  1. Your Namecheap username")
@@ -217,24 +141,361 @@ def check_credentials():
     return api_user, api_key
 
 
-def _write_username(api_user):
-    """Write the username file mode 0600. The API key is not stored here."""
-    fd = os.open(CONFIG_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(f'NAMECHEAP_API_USER="{api_user}"\n')
-    os.chmod(CONFIG_FILE, stat.S_IRUSR | stat.S_IWUSR)
+def _write_private(path, text):
+    """Replace ``path`` with ``text`` at mode 0600 without truncating it first.
+
+    The new contents are written to a temporary file in the same directory and
+    then renamed into place. A failure leaves the existing file unchanged,
+    including when ``path`` is a symlink.
+    """
+    directory = os.path.dirname(os.path.abspath(path)) or "."
+    fd, tmp_path = tempfile.mkstemp(prefix=".namecheap-", dir=directory)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = None
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, stat.S_IRUSR | stat.S_IWUSR)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _write_user_config(api_user, source):
+    """Persist the user name and which keyring backend holds the API key."""
+    _write_private(
+        CONFIG_FILE,
+        f'NAMECHEAP_API_USER="{api_user}"\n'
+        f'NAMECHEAP_API_KEY_SOURCE="{source}"\n',
+    )
+
+
+def _keyring_backend_is_trusted(backend):
+    """OS credential stores only. File backends such as PlaintextKeyring are not."""
+    kind = type(backend)
+    module = kind.__module__ or ""
+    name = kind.__name__ or ""
+    if (
+        "Plaintext" in name
+        or module.startswith("keyrings.alt")
+        or module.startswith("keyring.backends.null")
+        or module.startswith("keyring.backends.fail")
+    ):
+        return False
+    return any(
+        module == prefix or module.startswith(prefix + ".")
+        for prefix in _TRUSTED_KEYRING_MODULES
+    )
+
+
+def _select_trusted_keyring_backend(backend):
+    nested = getattr(backend, "backends", None)
+    candidates = list(nested) if nested else [backend]
+    for candidate in candidates:
+        if _keyring_backend_is_trusted(candidate):
+            return candidate
+    return None
+
+
+def _trusted_keyring_backend():
+    try:
+        import keyring
+    except ImportError:
+        return None
+    try:
+        backend = keyring.get_keyring()
+    except Exception:
+        return None
+    return _select_trusted_keyring_backend(backend)
+
+
+def _keyring_module_store(account, secret):
+    backend = _trusted_keyring_backend()
+    if backend is None:
+        return False
+    backend.set_password(KEYRING_SERVICE, account, secret)
+    # A backend such as keyring.backends.null.Keyring returns from set_password
+    # without storing anything. Confirm the read before reporting success.
+    return backend.get_password(KEYRING_SERVICE, account) == secret
+
+
+def _keyring_module_load(account):
+    backend = _trusted_keyring_backend()
+    if backend is None:
+        return None
+    return backend.get_password(KEYRING_SERVICE, account)
+
+
+def _linux_store(account, secret):
+    tool = shutil.which("secret-tool")
+    if not tool:
+        return False
+    # `secret-tool store` replaces an item with the same attributes. Do not
+    # clear first: a failed store must leave the previous key in place.
+    proc = subprocess.run(
+        [tool, "store", "--label", "Namecheap API", "service", KEYRING_SERVICE, "username", account],
+        input=secret.encode("utf-8"),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+        timeout=30,
+    )
+    return proc.returncode == 0
+
+
+def _linux_load(account):
+    tool = shutil.which("secret-tool")
+    if not tool:
+        return None
+    proc = subprocess.run(
+        [tool, "lookup", "service", KEYRING_SERVICE, "username", account],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        check=False,
+        timeout=30,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+    return proc.stdout.decode("utf-8")
+
+
+def _macos_security():
+    library = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
+    library.SecKeychainFindGenericPassword.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_char_p,
+        ctypes.c_uint32, ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    library.SecKeychainFindGenericPassword.restype = ctypes.c_int32
+    library.SecKeychainAddGenericPassword.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_char_p,
+        ctypes.c_uint32, ctypes.c_char_p,
+        ctypes.c_uint32, ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p),
+    ]
+    library.SecKeychainAddGenericPassword.restype = ctypes.c_int32
+    library.SecKeychainItemModifyAttributesAndData.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_char_p,
+    ]
+    library.SecKeychainItemModifyAttributesAndData.restype = ctypes.c_int32
+    library.SecKeychainItemFreeContent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    library.SecKeychainItemFreeContent.restype = ctypes.c_int32
+    return library
+
+
+def _macos_release(item):
+    core = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    core.CFRelease.argtypes = [ctypes.c_void_p]
+    core.CFRelease(item)
+
+
+def _macos_write(security, account, secret, existing_item, release):
+    """Update an existing Keychain item in place, or add one when it is absent."""
+    service = KEYRING_SERVICE.encode("utf-8")
+    acct = account.encode("utf-8")
+    blob = secret.encode("utf-8")
+    if existing_item:
+        try:
+            status = security.SecKeychainItemModifyAttributesAndData(
+                existing_item, None, len(blob), blob,
+            )
+            return status == 0
+        finally:
+            release(existing_item)
+    status = security.SecKeychainAddGenericPassword(
+        None, len(service), service, len(acct), acct, len(blob), blob, None,
+    )
+    return status == 0
+
+
+def _macos_store(account, secret):
+    security = _macos_security()
+    service = KEYRING_SERVICE.encode("utf-8")
+    acct = account.encode("utf-8")
+    item = ctypes.c_void_p()
+    found = security.SecKeychainFindGenericPassword(
+        None, len(service), service, len(acct), acct, None, None, ctypes.byref(item),
+    )
+    existing = item if found == 0 and item.value else None
+    return _macos_write(security, account, secret, existing, _macos_release)
+
+
+def _macos_load(account):
+    security = _macos_security()
+    service = KEYRING_SERVICE.encode("utf-8")
+    acct = account.encode("utf-8")
+    length = ctypes.c_uint32()
+    data = ctypes.c_void_p()
+    status = security.SecKeychainFindGenericPassword(
+        None, len(service), service, len(acct), acct,
+        ctypes.byref(length), ctypes.byref(data), None,
+    )
+    if status != 0 or not data.value:
+        return None
+    try:
+        return ctypes.string_at(data.value, length.value).decode("utf-8")
+    finally:
+        security.SecKeychainItemFreeContent(None, data)
+
+
+class _CredentialW(ctypes.Structure):
+    _fields_ = [
+        ("Flags", ctypes.c_uint32),
+        ("Type", ctypes.c_uint32),
+        ("TargetName", ctypes.c_wchar_p),
+        ("Comment", ctypes.c_wchar_p),
+        ("LastWrittenLow", ctypes.c_uint32),
+        ("LastWrittenHigh", ctypes.c_uint32),
+        ("CredentialBlobSize", ctypes.c_uint32),
+        ("CredentialBlob", ctypes.POINTER(ctypes.c_byte)),
+        ("Persist", ctypes.c_uint32),
+        ("AttributeCount", ctypes.c_uint32),
+        ("Attributes", ctypes.c_void_p),
+        ("TargetAlias", ctypes.c_wchar_p),
+        ("UserName", ctypes.c_wchar_p),
+    ]
+
+
+def _windows_store(account, secret):
+    advapi = ctypes.windll.advapi32
+    target = f"{KEYRING_SERVICE}:{account}"
+    blob = secret.encode("utf-16-le")
+    buffer = ctypes.create_string_buffer(blob)
+    cred = _CredentialW()
+    cred.Type = 1  # CRED_TYPE_GENERIC
+    cred.TargetName = target
+    cred.CredentialBlobSize = len(blob)
+    cred.CredentialBlob = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_byte))
+    cred.Persist = 2  # CRED_PERSIST_LOCAL_MACHINE
+    cred.UserName = account
+    advapi.CredWriteW.argtypes = [ctypes.POINTER(_CredentialW), ctypes.c_uint32]
+    advapi.CredWriteW.restype = ctypes.c_int
+    return bool(advapi.CredWriteW(ctypes.byref(cred), 0))
+
+
+def _windows_load(account):
+    advapi = ctypes.windll.advapi32
+    target = f"{KEYRING_SERVICE}:{account}"
+    pcred = ctypes.POINTER(_CredentialW)()
+    advapi.CredReadW.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.POINTER(ctypes.POINTER(_CredentialW)),
+    ]
+    advapi.CredReadW.restype = ctypes.c_int
+    if not advapi.CredReadW(target, 1, 0, ctypes.byref(pcred)):
+        return None
+    try:
+        cred = pcred.contents
+        raw = ctypes.string_at(cred.CredentialBlob, cred.CredentialBlobSize)
+        return raw.decode("utf-16-le")
+    finally:
+        advapi.CredFree.argtypes = [ctypes.c_void_p]
+        advapi.CredFree(pcred)
+
+
+def _platform_source():
+    if sys.platform == "darwin":
+        return SOURCE_MACOS
+    if sys.platform == "win32":
+        return SOURCE_WINDOWS
+    return SOURCE_SECRET_TOOL
+
+
+def _platform_store(account, secret):
+    if sys.platform == "darwin":
+        return _macos_store(account, secret)
+    if sys.platform == "win32":
+        return _windows_store(account, secret)
+    return _linux_store(account, secret)
+
+
+def _loader_for(source):
+    return {
+        SOURCE_KEYRING_MODULE: _keyring_module_load,
+        SOURCE_SECRET_TOOL: _linux_load,
+        SOURCE_MACOS: _macos_load,
+        SOURCE_WINDOWS: _windows_load,
+    }.get(source)
+
+
+def _store_secret(account, secret):
+    """Save an API key in an OS keyring. Returns the backend name, or None.
+
+    The API key is never written to a file. A plaintext keyring backend is
+    skipped so the caller can use the platform store or leave the key unset.
+    """
+    if not account or not secret:
+        return None
+    try:
+        stored = _keyring_module_store(account, secret)
+    except Exception:
+        # The optional keyring package failed. Keep going and try the OS backend.
+        stored = False
+    if stored:
+        return SOURCE_KEYRING_MODULE
+    try:
+        if _platform_store(account, secret):
+            return _platform_source()
+    except Exception:
+        return None
+    return None
+
+
+def _load_secret(account, source=None):
+    """Read an API key from the backend that stored it.
+
+    ``source`` is the value recorded in the config file. When it names a
+    backend, that backend is the only one consulted, so a stale entry in
+    another store cannot mask the key that setup just wrote. An unknown or
+    generic source prefers the platform store over the Python keyring package.
+    """
+    if not account:
+        return None
+    if source and source != "keyring":
+        loader = _loader_for(source)
+        loaders = [loader] if loader else []
+    elif sys.platform == "darwin":
+        loaders = [_macos_load, _keyring_module_load]
+    elif sys.platform == "win32":
+        loaders = [_windows_load, _keyring_module_load]
+    else:
+        loaders = [_linux_load, _keyring_module_load]
+    for loader in loaders:
+        try:
+            value = loader(account)
+        except Exception:
+            value = None
+        if value:
+            return value
+    return None
 
 
 def save_config(api_user, api_key):
-    """Save the username to disk and the API key to the OS keyring.
+    """Store the API key in the keyring and the user name in the config file.
 
-    The API key is never written to ``~/.namecheap-api`` or any other file.
-    Returns True when the key was stored in the OS keyring. When the optional
-    ``keyring`` package is missing, the caller must keep the key in
-    ``NAMECHEAP_API_KEY`` only.
+    Returns True when the key was stored. The key itself is not written to
+    disk. A failed store leaves any existing config file unchanged.
     """
-    _write_username(api_user)
-    return _keyring_set(api_user, api_key)
+    if not api_user or not api_key:
+        return False
+    source = _store_secret(api_user, api_key)
+    if not isinstance(source, str) or not source:
+        return False
+    try:
+        _write_user_config(api_user, source)
+    except OSError:
+        return False
+    return True
 
 
 # --- Networking -----------------------------------------------------------
@@ -369,18 +630,14 @@ def cmd_setup(_args):
         err("Both username and API key are required.")
         sys.exit(1)
 
-    stored = save_config(api_user, api_key)
-    if stored:
-        success(f"Username saved to {CONFIG_FILE}; API key stored in the OS keyring.")
+    if save_config(api_user, api_key):
+        success(f"Username saved to {CONFIG_FILE} (mode 600).")
+        success("API key stored in the system keyring.")
     else:
-        success(f"Username saved to {CONFIG_FILE}.")
-        warn("The API key was not saved. It is never written to disk.")
-        print("In bash, read it without putting the secret in shell history:")
-        print("  read -rs NAMECHEAP_API_KEY")
-        print("  export NAMECHEAP_API_KEY")
-        print("Or install the optional 'keyring' package with an OS backend")
-        print("(macOS Keychain, Windows Credential Manager, Secret Service, or KWallet)")
-        print("and run setup again. A plaintext file backend is not used.")
+        warn("Credentials were not fully saved. An existing config file was left unchanged.")
+        print("The API key was not written to the config file.")
+        print("Export NAMECHEAP_API_USER and NAMECHEAP_API_KEY to use the CLI from a new shell.")
+        print("Install secret-tool (libsecret-tools) or the Python 'keyring' package, then run setup again.")
     print("\nTesting API connection...")
     try:
         # Use the just-entered credentials directly for the validation call.

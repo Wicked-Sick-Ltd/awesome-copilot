@@ -15,16 +15,16 @@ DO NOT USE FOR: domain registration/purchase, SSL certificate management, hostin
 
 Before executing any API commands, verify credentials are configured:
 
-1. **Check for credentials** — `NAMECHEAP_API_USER` and `NAMECHEAP_API_KEY` in the environment, or a username in `~/.namecheap-api` plus a key in the OS keyring.
+1. **Check for existing config** — look for `~/.namecheap-api`
 2. If not configured, guide the user through setup:
    a. **Show public IP** — run `python3 namecheap.py public-ip` to display the user's public IP
    b. **Instruct IP whitelisting** — tell the user to go to https://ap.www.namecheap.com/settings/tools/apiaccess/, enable API (select ON), and whitelist the displayed IP
-   c. **Have the user run setup themselves** — ask the user to run `python3 namecheap.py setup` directly **in their own terminal**. The script prompts for the username and reads the API key with a hidden prompt (`getpass`). It writes only the username to `~/.namecheap-api` with mode `600`. The API key is stored only when the optional `keyring` package resolves to an OS backend (macOS Keychain, Windows Credential Manager, Secret Service, or KWallet). A plaintext file backend is refused. Otherwise the key is not persisted; in bash the user reads it with `read -rs NAMECHEAP_API_KEY` and then `export NAMECHEAP_API_KEY`, so the secret is not part of the command text. **Never ask the user to paste their API key into the chat, and never log, echo, or display the API key value. Never write the API key into `~/.namecheap-api`, shell history, or any other file.**
+   c. **Have the user run setup themselves** — ask the user to run `python3 namecheap.py setup` directly **in their own terminal**. The script prompts for the username and reads the API key with a hidden prompt (`getpass`), saves the user name to `~/.namecheap-api` (mode 600), stores the API key in the system keyring, and validates the connection. **Never ask the user to paste their API key into the chat, and never log, echo, or display the API key value.** If you cannot run an interactive terminal for the user, instruct them to run `setup` themselves, or to export `NAMECHEAP_API_USER` and `NAMECHEAP_API_KEY` as environment variables in their own shell — rather than collecting the secret via `ask_user`.
    d. **Confirm** — once the user reports setup succeeded, proceed with DNS operations.
 
 ### DNS Operations
 
-Use the `namecheap.py` script (bundled in this skill's directory) for all API interactions. It requires only Python 3 and works the same on macOS, Linux, and Windows. The optional `keyring` package stores the API key in the OS keyring; without it, set `NAMECHEAP_API_KEY` in the environment. No other packages are required:
+Use the `namecheap.py` script (bundled in this skill's directory) for all API interactions. It requires only Python 3 (standard library only — no `pip install` needed) and works the same on macOS, Linux, and Windows:
 
 ```bash
 # Show public IP (for setup)
@@ -102,7 +102,7 @@ python3 namecheap.py domains.ns.update --domain example.com --nameserver ns1.exa
 
 ## Behavior
 
-- **Always check credentials first.** Before any API operation, verify `NAMECHEAP_API_KEY` is set in the environment or available from the OS keyring (the username may live in `~/.namecheap-api`). If not, run the setup flow.
+- **Always check credentials first.** Before any API operation, the script needs `NAMECHEAP_API_USER` and `NAMECHEAP_API_KEY` from the environment, the system keyring, or a legacy `~/.namecheap-api` file. If a command reports that credentials are missing, run the setup flow.
 - **Show current records before modifying.** Before adding or removing records, always fetch and display the current DNS records so the user can confirm the change.
 - **Use `ask_user` to confirm destructive changes.** Before removing records or replacing all records with `setHosts`, confirm with the user.
 - **The Namecheap `setHosts` API replaces ALL records.** Never call `domains.dns.setHosts` directly unless you have fetched all existing records first. Use `dns.addHost` and `dns.removeHost` for safe single-record operations — they handle the fetch-modify-write cycle internally.
@@ -111,21 +111,22 @@ python3 namecheap.py domains.ns.update --domain example.com --nameserver ns1.exa
 
 ## Credential Storage
 
-`~/.namecheap-api` stores the username only, and must have mode `600` (owner read/write):
+`setup` writes only the user name to `~/.namecheap-api` (mode `600`) and stores the API key in an OS keyring. The Python `keyring` package is used only when its active backend is an OS store such as Secret Service, Keychain, or Credential Manager. A plaintext file backend is skipped. Otherwise setup uses macOS Keychain, Windows Credential Manager, or `secret-tool`. Later commands read the key from the backend named in the config file. The key is not written to that file.
 
 ```bash
 NAMECHEAP_API_USER="username"
+NAMECHEAP_API_KEY_SOURCE="secret-tool"
 ```
 
-The API key is never written to that file or any other file. `setup` stores it only when the optional Python package `keyring` resolves to an OS backend (macOS Keychain, Windows Credential Manager, Secret Service, or KWallet). Plaintext file backends are not used. Otherwise, in bash, read the key from a hidden prompt so the secret is not saved in shell history:
+`NAMECHEAP_API_KEY_SOURCE` names the backend that accepted the key: `keyring-module`, `secret-tool`, `macos-keychain`, or `windows-credential-manager`. A plaintext file backend from the `keyring` package is not used.
+
+`NAMECHEAP_API_USER` and `NAMECHEAP_API_KEY` environment variables take precedence. A legacy config file that still contains `NAMECHEAP_API_KEY` is still read so existing setups keep working. On a machine with no keyring, export those two variables instead of expecting `setup` to save the key.
+
+Credential regression checks are in [`namecheap_test.py`](namecheap_test.py). From this skill folder, run:
 
 ```bash
-read -rs NAMECHEAP_API_USER
-read -rs NAMECHEAP_API_KEY
-export NAMECHEAP_API_USER NAMECHEAP_API_KEY
+python3 namecheap_test.py
 ```
-
-Environment variables take precedence over the username file and the keyring. If an older config file still contains `NAMECHEAP_API_KEY`, the script ignores that line and warns. Delete the line after the key is available from the environment or the keyring.
 
 ## Supported Record Types
 

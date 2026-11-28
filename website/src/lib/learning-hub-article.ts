@@ -103,20 +103,6 @@ function splitCallouts(html: string, kinds: CalloutKind[]): ArticleBlock[] {
 }
 
 /**
- * Removes HTML tags from heading text. Repeat until the string stops changing
- * so one replacement cannot leave another tag match behind.
- */
-function stripHtmlTags(value: string): string {
-  let current = value;
-  let previous = "";
-  do {
-    previous = current;
-    current = current.replace(/<[^>]+>/g, "");
-  } while (current !== previous);
-  return current;
-}
-
-/**
  * Removes decorative emoji (and the variation-selector/ZWJ glyphs that
  * usually trail them) from heading text used in the "In this article" nav.
  */
@@ -125,6 +111,21 @@ export function stripEmoji(text: string): string {
     .replace(/[\p{Extended_Pictographic}\u200d\ufe0f]/gu, "")
     .replace(/\s{2,}/g, " ")
     .trim();
+}
+
+/**
+ * Remove tags for plain heading text. The replacement runs until the string
+ * stops changing so a nested fragment cannot reassemble a tag such as
+ * `<script`, then any leftover bracket is escaped.
+ */
+function plainHeading(value: string): string {
+  let current = value;
+  let previous: string;
+  do {
+    previous = current;
+    current = current.replace(/<[^>]+>/g, "");
+  } while (current !== previous);
+  return current.replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
 /** Remove the markdown title because the article chassis already renders it. */
@@ -175,7 +176,7 @@ export function buildArticleSections(
       // the article body, but stripped down to plain text in the "In this
       // article" nav they read as stray glyphs — other Learning Hub pages
       // don't emoji-decorate their nav, so strip them here for consistency (#2962).
-      heading: stripEmoji(stripHtmlTags(heading[2]).trim()),
+      heading: stripEmoji(plainHeading(heading[2]).trim()),
       from: heading.index ?? 0,
     });
   }
