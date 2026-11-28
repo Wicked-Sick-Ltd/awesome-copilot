@@ -332,10 +332,12 @@ def _store_secret(account, secret):
     if not account or not secret:
         return False
     try:
-        if _keyring_module_store(account, secret):
-            return True
+        stored = _keyring_module_store(account, secret)
     except Exception:
-        pass
+        # The optional keyring package failed. Keep going and try the OS backend.
+        stored = False
+    if stored:
+        return True
     try:
         if sys.platform == "darwin":
             return _macos_store(account, secret)

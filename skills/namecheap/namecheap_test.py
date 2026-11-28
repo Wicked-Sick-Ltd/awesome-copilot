@@ -4,6 +4,7 @@
 import importlib.util
 import os
 import stat
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -27,6 +28,7 @@ class CredentialStorageTest(unittest.TestCase):
         for name in ("NAMECHEAP_API_USER", "NAMECHEAP_API_KEY"):
             self.env[name] = os.environ.pop(name, None)
         self.secrets = {}
+        self.real_store = self.mod._store_secret
 
         def store(account, secret):
             self.secrets[account] = secret
@@ -120,6 +122,26 @@ class CredentialStorageTest(unittest.TestCase):
         for args, kwargs in calls:
             self.assertNotIn("hidden-key", " ".join(args))
         self.assertEqual(calls[-1][1]["input"], b"hidden-key")
+
+    def test_keyring_module_failure_uses_the_platform_backend(self):
+        def boom(account, secret):
+            raise RuntimeError("no keyring backend")
+
+        seen = []
+
+        def backend(account, secret):
+            seen.append((account, secret))
+            return True
+
+        self.mod._keyring_module_store = boom
+        if sys.platform == "darwin":
+            self.mod._macos_store = backend
+        elif sys.platform == "win32":
+            self.mod._windows_store = backend
+        else:
+            self.mod._linux_store = backend
+        self.assertTrue(self.real_store("alice", "hidden-key"))
+        self.assertEqual(seen, [("alice", "hidden-key")])
 
     def test_empty_credentials_are_not_stored(self):
         real_store = _load_module()._store_secret
