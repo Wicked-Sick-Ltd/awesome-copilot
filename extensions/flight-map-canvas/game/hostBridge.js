@@ -12,9 +12,9 @@
 var HostBridge = (function () {
 
     var api = null;
-    // Map is an own-property allowlist: message.command can only call a
-    // handler registered with on(), never an inherited Object method.
-    var handlers = new Map();
+    // Null prototype: command lookup cannot see Object.prototype methods
+    // such as constructor or toString. Only names registered with on() exist.
+    var handlers = Object.create(null);
 
     // acquireVsCodeApi exists only inside a webview, and may be called
     // exactly once per page load
@@ -30,10 +30,12 @@ var HostBridge = (function () {
         window.addEventListener('message', function (event) {
             var message = event.data;
             if (!message || typeof message.command !== 'string') return;
-            if (!handlers.has(message.command)) return;
-            var fn = handlers.get(message.command);
-            if (typeof fn !== 'function') return;
-            fn(message);
+            // Allow-list: only an own property registered via on(), and only
+            // when that property is a function.
+            var command = message.command;
+            if (!Object.prototype.hasOwnProperty.call(handlers, command)) return;
+            var fn = handlers[command];
+            if (typeof fn === 'function') fn(message);
         });
     }
 
@@ -56,7 +58,7 @@ var HostBridge = (function () {
      */
     function on(command, fn) {
         if (typeof command !== 'string' || typeof fn !== 'function') return;
-        handlers.set(command, fn);
+        handlers[command] = fn;
     }
 
     /**
