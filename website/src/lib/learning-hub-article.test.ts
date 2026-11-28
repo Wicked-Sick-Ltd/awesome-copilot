@@ -37,6 +37,23 @@ test("preserves normal section IDs, callout kinds, and trailing-break behavior",
   assert.ok(!JSON.stringify(sections).includes("<hr>"));
 });
 
+test("heading text drops nested tags and escapes leftover brackets", () => {
+  const sections = buildArticleSections(
+    '<h2 id="code"><code>npm</code> install</h2>'
+      + '<h2 id="unsafe"><scr<script>ipt>Title</h2>'
+      + '<h2 id="open"><script alert</h2>',
+    "",
+  );
+  assert.deepEqual(sections.map((section) => section.heading), [
+    "npm install",
+    "ipt&gt;Title",
+    "&lt;script alert",
+  ]);
+  for (const section of sections) {
+    assert.equal(section.heading?.includes("<script"), false);
+  }
+});
+
 test("removes only empty source anchors that duplicate rendered heading IDs", () => {
   const details = '<details><summary>Optional</summary><h3 id="markdown-fallback">Markdown Fallback</h3><p>Use the fallback.</p></details>';
   const source = `<a id="markdown-fallback"></a><a id="custom-anchor"></a>${details}`;

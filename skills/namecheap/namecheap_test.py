@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Regression tests for Namecheap credential storage."""
+
+import importlib.util
+import os
+import stat
+import tempfile
+import unittest
+from pathlib import Path
+
+
+def _load_module():
+    path = Path(__file__).with_name("namecheap.py")
+    spec = importlib.util.spec_from_file_location("namecheap_under_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class CredentialStorageTest(unittest.TestCase):
+    def setUp(self):
+        self.mod = _load_module()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.mod.CONFIG_FILE = os.path.join(self.tmp.name, ".namecheap-api")
+        self.env = {}
+        for name in ("NAMECHEAP_API_USER", "NAMECHEAP_API_KEY"):
+            self.env[name] = os.environ.pop(name, None)
+        self.secrets = {}
+
+        def store(account, secret):
+            self.secrets[account] = secret
+            return True
+
+        def load(account):
+            return self.secrets.get(account)
+
+        self.mod._store_secret = store
+        self.mod._load_secret = load
+
+    def tearDown(self):
+        for name, value in self.env.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+    def test_setup_does_not_write_the_api_key(self):
+        secret = "super-secret-value"
+        old_umask = os.umask(0)
+        try:
+            self.assertTrue(self.mod.save_config("alice", secret))
+        finally:
+            os.umask(old_umask)
+        text = Path(self.mod.CONFIG_FILE).read_text(encoding="utf-8")
+        self.assertNotIn(secret, text)
+        self.assertIn('NAMECHEAP_API_USER="alice"', text)
+        self.assertIn('NAMECHEAP_API_KEY_SOURCE="keyring"', text)
+        mode = stat.S_IMODE(os.stat(self.mod.CONFIG_FILE).st_mode)
+        self.assertEqual(mode, 0o600)
+        self.assertEqual(self.secrets["alice"], secret)
+        self.assertEqual(self.mod.load_config(), ("alice", secret))
+
+    def test_legacy_file_still_loads_and_failed_store_keeps_it(self):
+        path = Path(self.mod.CONFIG_FILE)
+        path.write_text(
+            'NAMECHEAP_API_USER="bob"\nNAMECHEAP_API_KEY="legacy-key"\n',
+            encoding="utf-8",
+        )
+        os.chmod(path, 0o600)
+        self.assertEqual(self.mod.load_config(), ("bob", "legacy-key"))
+
+        self.mod._store_secret = lambda account, secret: False
+        self.assertFalse(self.mod.save_config("alice", "new-secret"))
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("legacy-key", text)
+        self.assertNotIn("new-secret", text)
+
+    def test_environment_overrides_file_and_keyring(self):
+        Path(self.mod.CONFIG_FILE).write_text(
+            'NAMECHEAP_API_USER="file-user"\nNAMECHEAP_API_KEY="file-key"\n',
+            encoding="utf-8",
+        )
+        self.secrets["file-user"] = "ring-key"
+        os.environ["NAMECHEAP_API_USER"] = "env-user"
+        os.environ["NAMECHEAP_API_KEY"] = "env-key"
+        self.assertEqual(self.mod.load_config(), ("env-user", "env-key"))
+
+    def test_secret_tool_missing_does_not_store(self):
+        original_which = self.mod.shutil.which
+        self.mod.shutil.which = lambda name: None
+        try:
+            self.assertFalse(self.mod._linux_store("alice", "secret"))
+            self.assertIsNone(self.mod._linux_load("alice"))
+        finally:
+            self.mod.shutil.which = original_which
+
+    def test_secret_tool_gets_the_key_on_stdin_not_argv(self):
+        calls = []
+
+        def fake_run(args, **kwargs):
+            calls.append((list(args), kwargs))
+
+            class Proc:
+                returncode = 0
+                stdout = b""
+
+            return Proc()
+
+        original_which = self.mod.shutil.which
+        original_run = self.mod.subprocess.run
+        self.mod.shutil.which = lambda name: "/usr/bin/secret-tool"
+        self.mod.subprocess.run = fake_run
+        try:
+            self.assertTrue(self.mod._linux_store("alice", "hidden-key"))
+        finally:
+            self.mod.shutil.which = original_which
+            self.mod.subprocess.run = original_run
+        self.assertGreaterEqual(len(calls), 1)
+        for args, kwargs in calls:
+            self.assertNotIn("hidden-key", " ".join(args))
+        self.assertEqual(calls[-1][1]["input"], b"hidden-key")
+
+    def test_empty_credentials_are_not_stored(self):
+        real_store = _load_module()._store_secret
+        self.assertFalse(real_store("", "secret"))
+        self.assertFalse(real_store("alice", ""))
+
+
+if __name__ == "__main__":
+    unittest.main()

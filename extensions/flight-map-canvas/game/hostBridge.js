@@ -12,7 +12,9 @@
 var HostBridge = (function () {
 
     var api = null;
-    var handlers = {};
+    // Map is an own-property allowlist: message.command can only call a
+    // handler registered with on(), never an inherited Object method.
+    var handlers = new Map();
 
     // acquireVsCodeApi exists only inside a webview, and may be called
     // exactly once per page load
@@ -27,9 +29,11 @@ var HostBridge = (function () {
     if (api) {
         window.addEventListener('message', function (event) {
             var message = event.data;
-            if (!message || !message.command) return;
-            var fn = handlers[message.command];
-            if (fn) fn(message);
+            if (!message || typeof message.command !== 'string') return;
+            if (!handlers.has(message.command)) return;
+            var fn = handlers.get(message.command);
+            if (typeof fn !== 'function') return;
+            fn(message);
         });
     }
 
@@ -51,7 +55,8 @@ var HostBridge = (function () {
      * Register a handler for a command sent by the extension host.
      */
     function on(command, fn) {
-        handlers[command] = fn;
+        if (typeof command !== 'string' || typeof fn !== 'function') return;
+        handlers.set(command, fn);
     }
 
     /**

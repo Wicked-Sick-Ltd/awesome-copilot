@@ -1,17 +1,24 @@
 #!/usr/bin/env python3
 """Namecheap API CLI wrapper for DNS management.
 
-Uses only the Python standard library (no third-party dependencies). Credentials
-are read from ``~/.namecheap-api`` (or env vars) and are never passed on the
-command line, so they cannot leak via ``ps``/shell history.
+Uses the Python standard library. The API key is read from the environment or
+the system keyring when a command runs; it is not written to ``~/.namecheap-api``.
+That file stores the user name only and is created mode 0600. The optional
+third-party ``keyring`` package is used when it is already installed. Credentials
+are never passed on the command line, so they cannot leak via ``ps`` or shell
+history. A legacy config file that still contains ``NAMECHEAP_API_KEY`` is
+still accepted.
 """
 
 import argparse
+import ctypes
 import getpass
 import json
 import os
 import re
+import shutil
 import stat
+import subprocess
 import sys
 import urllib.error
 import urllib.parse
@@ -20,6 +27,7 @@ import xml.etree.ElementTree as ET
 
 API_URL = "https://api.namecheap.com/xml.response"
 CONFIG_FILE = os.path.join(os.path.expanduser("~"), ".namecheap-api")
+KEYRING_SERVICE = "namecheap-api"
 
 # Known multi-part (second-level) public suffixes. Best-effort list, not a full
 # public-suffix database. For unlisted suffixes the domain is split on the last
@@ -75,22 +83,33 @@ class NamecheapError(Exception):
 
 # --- Configuration --------------------------------------------------------
 
+def _read_config_values():
+    """Parse ``~/.namecheap-api`` without creating it."""
+    if not os.path.isfile(CONFIG_FILE):
+        return {}
+    with open(CONFIG_FILE, "r", encoding="utf-8") as fh:
+        content = fh.read()
+    # File uses shell-style KEY="value" lines for backward compatibility.
+    pattern = re.compile(r'^\s*([A-Z_]+)\s*=\s*"?([^"\n]*)"?\s*$', re.MULTILINE)
+    return {m.group(1): m.group(2) for m in pattern.finditer(content)}
+
+
 def load_config():
-    """Return (api_user, api_key), preferring env vars then the config file."""
+    """Return (api_user, api_key).
+
+    Environment variables win. Otherwise the user name comes from the config
+    file and the API key comes from a legacy file entry or the system keyring.
+    """
     api_user = os.environ.get("NAMECHEAP_API_USER")
     api_key = os.environ.get("NAMECHEAP_API_KEY")
     if api_user and api_key:
         return api_user, api_key
 
-    if os.path.isfile(CONFIG_FILE):
-        with open(CONFIG_FILE, "r", encoding="utf-8") as fh:
-            content = fh.read()
-        # File uses shell-style KEY="value" lines for backward compatibility.
-        pattern = re.compile(r'^\s*([A-Z_]+)\s*=\s*"?([^"\n]*)"?\s*$', re.MULTILINE)
-        values = {m.group(1): m.group(2) for m in pattern.finditer(content)}
-        api_user = api_user or values.get("NAMECHEAP_API_USER")
-        api_key = api_key or values.get("NAMECHEAP_API_KEY")
-
+    values = _read_config_values()
+    api_user = api_user or values.get("NAMECHEAP_API_USER")
+    api_key = api_key or values.get("NAMECHEAP_API_KEY")
+    if not api_key and api_user:
+        api_key = _load_secret(api_user)
     return api_user, api_key
 
 
@@ -99,7 +118,8 @@ def check_credentials():
     if not api_user or not api_key:
         err("Namecheap API credentials not configured.")
         print()
-        print("Run 'python3 namecheap.py setup' to configure your credentials.")
+        print("Run 'python3 namecheap.py setup' to store the API key in the system keyring,")
+        print("or set NAMECHEAP_API_USER and NAMECHEAP_API_KEY in the environment.")
         print()
         print("You need:")
         print("  1. Your Namecheap username")
@@ -109,11 +129,256 @@ def check_credentials():
     return api_user, api_key
 
 
+def _write_private(path, text):
+    """Create or replace ``path`` as mode 0600, then write ``text``."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if nofollow:
+        flags |= nofollow
+    fd = os.open(path, flags, 0o600)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+    except OSError:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    if not hasattr(os, "fchmod"):
+        os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+
+
+def _write_user_config(api_user):
+    """Persist the user name and a non-secret pointer to the keyring."""
+    _write_private(
+        CONFIG_FILE,
+        f'NAMECHEAP_API_USER="{api_user}"\n'
+        'NAMECHEAP_API_KEY_SOURCE="keyring"\n',
+    )
+
+
+def _keyring_module_store(account, secret):
+    try:
+        import keyring
+    except ImportError:
+        return False
+    keyring.set_password(KEYRING_SERVICE, account, secret)
+    return True
+
+
+def _keyring_module_load(account):
+    try:
+        import keyring
+    except ImportError:
+        return None
+    return keyring.get_password(KEYRING_SERVICE, account)
+
+
+def _linux_store(account, secret):
+    tool = shutil.which("secret-tool")
+    if not tool:
+        return False
+    subprocess.run(
+        [tool, "clear", "service", KEYRING_SERVICE, "username", account],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+        timeout=30,
+    )
+    proc = subprocess.run(
+        [tool, "store", "--label", "Namecheap API", "service", KEYRING_SERVICE, "username", account],
+        input=secret.encode("utf-8"),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+        timeout=30,
+    )
+    return proc.returncode == 0
+
+
+def _linux_load(account):
+    tool = shutil.which("secret-tool")
+    if not tool:
+        return None
+    proc = subprocess.run(
+        [tool, "lookup", "service", KEYRING_SERVICE, "username", account],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        check=False,
+        timeout=30,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+    return proc.stdout.decode("utf-8")
+
+
+def _macos_security():
+    library = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
+    library.SecKeychainFindGenericPassword.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_char_p,
+        ctypes.c_uint32, ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    library.SecKeychainFindGenericPassword.restype = ctypes.c_int32
+    library.SecKeychainAddGenericPassword.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_char_p,
+        ctypes.c_uint32, ctypes.c_char_p,
+        ctypes.c_uint32, ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p),
+    ]
+    library.SecKeychainAddGenericPassword.restype = ctypes.c_int32
+    library.SecKeychainItemDelete.argtypes = [ctypes.c_void_p]
+    library.SecKeychainItemDelete.restype = ctypes.c_int32
+    library.SecKeychainItemFreeContent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    library.SecKeychainItemFreeContent.restype = ctypes.c_int32
+    return library
+
+
+def _macos_store(account, secret):
+    security = _macos_security()
+    service = KEYRING_SERVICE.encode("utf-8")
+    acct = account.encode("utf-8")
+    blob = secret.encode("utf-8")
+    item = ctypes.c_void_p()
+    found = security.SecKeychainFindGenericPassword(
+        None, len(service), service, len(acct), acct, None, None, ctypes.byref(item),
+    )
+    if found == 0 and item.value:
+        security.SecKeychainItemDelete(item)
+        core = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        core.CFRelease.argtypes = [ctypes.c_void_p]
+        core.CFRelease(item)
+    status = security.SecKeychainAddGenericPassword(
+        None, len(service), service, len(acct), acct, len(blob), blob, None,
+    )
+    return status == 0
+
+
+def _macos_load(account):
+    security = _macos_security()
+    service = KEYRING_SERVICE.encode("utf-8")
+    acct = account.encode("utf-8")
+    length = ctypes.c_uint32()
+    data = ctypes.c_void_p()
+    status = security.SecKeychainFindGenericPassword(
+        None, len(service), service, len(acct), acct,
+        ctypes.byref(length), ctypes.byref(data), None,
+    )
+    if status != 0 or not data.value:
+        return None
+    try:
+        return ctypes.string_at(data.value, length.value).decode("utf-8")
+    finally:
+        security.SecKeychainItemFreeContent(None, data)
+
+
+class _CredentialW(ctypes.Structure):
+    _fields_ = [
+        ("Flags", ctypes.c_uint32),
+        ("Type", ctypes.c_uint32),
+        ("TargetName", ctypes.c_wchar_p),
+        ("Comment", ctypes.c_wchar_p),
+        ("LastWrittenLow", ctypes.c_uint32),
+        ("LastWrittenHigh", ctypes.c_uint32),
+        ("CredentialBlobSize", ctypes.c_uint32),
+        ("CredentialBlob", ctypes.POINTER(ctypes.c_byte)),
+        ("Persist", ctypes.c_uint32),
+        ("AttributeCount", ctypes.c_uint32),
+        ("Attributes", ctypes.c_void_p),
+        ("TargetAlias", ctypes.c_wchar_p),
+        ("UserName", ctypes.c_wchar_p),
+    ]
+
+
+def _windows_store(account, secret):
+    advapi = ctypes.windll.advapi32
+    target = f"{KEYRING_SERVICE}:{account}"
+    blob = secret.encode("utf-16-le")
+    buffer = ctypes.create_string_buffer(blob)
+    cred = _CredentialW()
+    cred.Type = 1  # CRED_TYPE_GENERIC
+    cred.TargetName = target
+    cred.CredentialBlobSize = len(blob)
+    cred.CredentialBlob = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_byte))
+    cred.Persist = 2  # CRED_PERSIST_LOCAL_MACHINE
+    cred.UserName = account
+    advapi.CredWriteW.argtypes = [ctypes.POINTER(_CredentialW), ctypes.c_uint32]
+    advapi.CredWriteW.restype = ctypes.c_int
+    return bool(advapi.CredWriteW(ctypes.byref(cred), 0))
+
+
+def _windows_load(account):
+    advapi = ctypes.windll.advapi32
+    target = f"{KEYRING_SERVICE}:{account}"
+    pcred = ctypes.POINTER(_CredentialW)()
+    advapi.CredReadW.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.POINTER(ctypes.POINTER(_CredentialW)),
+    ]
+    advapi.CredReadW.restype = ctypes.c_int
+    if not advapi.CredReadW(target, 1, 0, ctypes.byref(pcred)):
+        return None
+    try:
+        cred = pcred.contents
+        raw = ctypes.string_at(cred.CredentialBlob, cred.CredentialBlobSize)
+        return raw.decode("utf-16-le")
+    finally:
+        advapi.CredFree.argtypes = [ctypes.c_void_p]
+        advapi.CredFree(pcred)
+
+
+def _store_secret(account, secret):
+    """Save an API key in the OS keyring. Never writes it to a file."""
+    if not account or not secret:
+        return False
+    try:
+        if _keyring_module_store(account, secret):
+            return True
+    except Exception:
+        pass
+    try:
+        if sys.platform == "darwin":
+            return _macos_store(account, secret)
+        if sys.platform == "win32":
+            return _windows_store(account, secret)
+        return _linux_store(account, secret)
+    except Exception:
+        return False
+
+
+def _load_secret(account):
+    """Read an API key from the OS keyring. Returns None when it is absent."""
+    if not account:
+        return None
+    loaders = [_keyring_module_load]
+    if sys.platform == "darwin":
+        loaders.append(_macos_load)
+    elif sys.platform == "win32":
+        loaders.append(_windows_load)
+    else:
+        loaders.append(_linux_load)
+    for loader in loaders:
+        try:
+            value = loader(account)
+        except Exception:
+            value = None
+        if value:
+            return value
+    return None
+
+
 def save_config(api_user, api_key):
-    with open(CONFIG_FILE, "w", encoding="utf-8") as fh:
-        fh.write(f'NAMECHEAP_API_USER="{api_user}"\n')
-        fh.write(f'NAMECHEAP_API_KEY="{api_key}"\n')
-    os.chmod(CONFIG_FILE, stat.S_IRUSR | stat.S_IWUSR)  # 600
+    """Store the API key in the keyring and the user name in the config file.
+
+    Returns True when the key was stored. The key itself is not written to
+    disk. A failed store leaves any existing config file unchanged.
+    """
+    if not api_user or not api_key:
+        return False
+    if not _store_secret(api_user, api_key):
+        return False
+    _write_user_config(api_user)
+    return True
 
 
 # --- Networking -----------------------------------------------------------
@@ -248,8 +513,13 @@ def cmd_setup(_args):
         err("Both username and API key are required.")
         sys.exit(1)
 
-    save_config(api_user, api_key)
-    success(f"Credentials saved to {CONFIG_FILE}")
+    if save_config(api_user, api_key):
+        success(f"Username saved to {CONFIG_FILE} (mode 600).")
+        success("API key stored in the system keyring.")
+    else:
+        warn("The API key was not saved. It was not written to disk.")
+        print("Export NAMECHEAP_API_USER and NAMECHEAP_API_KEY to use the CLI from a new shell.")
+        print("Install secret-tool (libsecret-tools) or the Python 'keyring' package, then run setup again.")
     print("\nTesting API connection...")
     try:
         # Use the just-entered credentials directly for the validation call.
