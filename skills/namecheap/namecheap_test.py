@@ -206,6 +206,58 @@ class CredentialStorageTest(unittest.TestCase):
         self.assertEqual(self.real_store("alice", "hidden-key"), self.mod._platform_source())
         self.assertEqual(seen, ["hidden-key"])
 
+    def test_null_keyring_write_is_not_success_and_keeps_a_legacy_key(self):
+        class NullKeyring:
+            def set_password(self, service, username, password):
+                return None
+
+            def get_password(self, service, username):
+                return None
+
+        NullKeyring.__module__ = "keyring.backends.null"
+        self.assertFalse(self.mod._keyring_backend_is_trusted(NullKeyring()))
+
+        class NoopTrusted:
+            def set_password(self, service, username, password):
+                return None
+
+            def get_password(self, service, username):
+                return None
+
+        NoopTrusted.__module__ = "keyring.backends.SecretService"
+        self.mod._trusted_keyring_backend = lambda: NoopTrusted()
+        self.mod._linux_store = lambda account, secret: False
+        self.mod._macos_store = lambda account, secret: False
+        self.mod._windows_store = lambda account, secret: False
+        self.mod._store_secret = self.real_store
+        path = Path(self.mod.CONFIG_FILE)
+        path.write_text(
+            'NAMECHEAP_API_USER="bob"\nNAMECHEAP_API_KEY="legacy-key"\n',
+            encoding="utf-8",
+        )
+        self.assertFalse(self.mod.save_config("bob", "new-key"))
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("legacy-key", text)
+        self.assertNotIn("new-key", text)
+
+    def test_verified_keyring_write_is_accepted(self):
+        class MemoryKeyring:
+            def __init__(self):
+                self.data = {}
+
+            def set_password(self, service, username, password):
+                self.data[(service, username)] = password
+
+            def get_password(self, service, username):
+                return self.data.get((service, username))
+
+        MemoryKeyring.__module__ = "keyring.backends.SecretService"
+        self.mod._trusted_keyring_backend = lambda: MemoryKeyring()
+        self.mod._linux_store = lambda account, secret: (_ for _ in ()).throw(
+            AssertionError("platform store should not run after a verified write")
+        )
+        self.assertEqual(self.real_store("alice", "hidden-key"), self.mod.SOURCE_KEYRING_MODULE)
+
     def test_load_uses_the_backend_that_accepted_the_write(self):
         calls = []
 

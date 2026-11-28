@@ -173,7 +173,12 @@ def _keyring_backend_is_trusted(backend):
     kind = type(backend)
     module = kind.__module__ or ""
     name = kind.__name__ or ""
-    if "Plaintext" in name or module.startswith("keyrings.alt"):
+    if (
+        "Plaintext" in name
+        or module.startswith("keyrings.alt")
+        or module.startswith("keyring.backends.null")
+        or module.startswith("keyring.backends.fail")
+    ):
         return False
     return any(
         module == prefix or module.startswith(prefix + ".")
@@ -207,7 +212,9 @@ def _keyring_module_store(account, secret):
     if backend is None:
         return False
     backend.set_password(KEYRING_SERVICE, account, secret)
-    return True
+    # A backend such as keyring.backends.null.Keyring returns from set_password
+    # without storing anything. Confirm the read before reporting success.
+    return backend.get_password(KEYRING_SERVICE, account) == secret
 
 
 def _keyring_module_load(account):
