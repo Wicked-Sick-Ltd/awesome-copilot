@@ -240,6 +240,8 @@ def _open_output_nofollow(root: str, parts: List[str]):
                     try:
                         os.mkdir(name, 0o777, dir_fd=dir_fd)
                     except FileExistsError:
+                        # A concurrent creator won the race. The open below
+                        # still rejects a symbolic link or a non-directory.
                         pass
                     next_fd = os.open(name, dir_flags, dir_fd=dir_fd)
             except OSError as e:
