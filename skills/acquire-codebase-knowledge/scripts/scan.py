@@ -271,6 +271,91 @@ def _is_link_or_reparse_point(info: os.stat_result) -> bool:
     return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_reparse_tag", 0))
 
 
+def _same_file(left: os.stat_result, right: os.stat_result) -> bool:
+    return (left.st_dev, left.st_ino) == (right.st_dev, right.st_ino)
+
+
+def _refuse_link_or_non_regular(info: os.stat_result, target: str) -> None:
+    if _is_link_or_reparse_point(info) or not stat.S_ISREG(info.st_mode):
+        raise OutputPathError(f"{target} is a symbolic link or not a regular file")
+
+
+def _remove_file_created_through_link(fd: int, target: str) -> None:
+    """Close fd and remove the empty file an exclusive create made by following a link."""
+    try:
+        opened = os.fstat(fd)
+        resolved = os.path.realpath(target)
+        if os.path.normcase(os.path.abspath(resolved)) == os.path.normcase(os.path.abspath(target)):
+            return
+        info = os.lstat(resolved)
+        if (
+            stat.S_ISREG(info.st_mode)
+            and info.st_nlink == 1
+            and info.st_size == 0
+            and _same_file(info, opened)
+        ):
+            os.unlink(resolved)
+    except OSError:
+        # Removing the empty file is best-effort. The caller still refuses
+        # this path and does not write the report through the fd.
+        pass
+    finally:
+        os.close(fd)
+
+
+def _open_checked_regular_file(target: str) -> int:
+    """Open target for writing. A dangling link must not be followed, even by O_EXCL.
+
+    On Windows, creating with O_CREAT|O_EXCL follows a dangling reparse point and
+    succeeds on the target outside the project. lstat before that call, and do
+    not truncate unless the fd is the regular file at this path.
+    """
+    binary = getattr(os, "O_BINARY", 0)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        existing = os.lstat(target)
+    except FileNotFoundError:
+        existing = None
+    if existing is not None:
+        _refuse_link_or_non_regular(existing, target)
+
+    try:
+        if existing is None:
+            fd = os.open(
+                target,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | binary,
+                0o666,
+            )
+        else:
+            fd = os.open(target, os.O_WRONLY | nofollow | binary)
+    except FileExistsError:
+        existing = os.lstat(target)
+        _refuse_link_or_non_regular(existing, target)
+        fd = os.open(target, os.O_WRONLY | nofollow | binary)
+
+    try:
+        current = os.lstat(target)
+        opened = os.fstat(fd)
+    except OSError:
+        os.close(fd)
+        raise
+    followed = (
+        _is_link_or_reparse_point(current)
+        or not stat.S_ISREG(current.st_mode)
+        or not _same_file(current, opened)
+    )
+    swapped = existing is not None and not _same_file(existing, opened)
+    if followed or swapped:
+        if followed and existing is None:
+            _remove_file_created_through_link(fd, target)
+        else:
+            os.close(fd)
+        if swapped and not followed:
+            raise OutputPathError(f"{target} changed while it was being opened")
+        raise OutputPathError(f"{target} is a symbolic link or not a regular file")
+    return fd
+
+
 def _open_output_checked(root: str, parts: List[str]):
     """Fallback for platforms where open() lacks dir_fd or O_NOFOLLOW (Windows)."""
     current = root
@@ -285,18 +370,7 @@ def _open_output_checked(root: str, parts: List[str]):
             raise OutputPathError(f"{current} is a symbolic link or not a directory")
 
     target = os.path.join(current, parts[-1])
-    binary = getattr(os, "O_BINARY", 0)
-    try:
-        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | binary, 0o666)
-    except FileExistsError:
-        before = os.lstat(target)
-        if _is_link_or_reparse_point(before) or not stat.S_ISREG(before.st_mode):
-            raise OutputPathError(f"{target} is a symbolic link or not a regular file")
-        fd = os.open(target, os.O_WRONLY | binary)
-        after = os.fstat(fd)
-        if (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino):
-            os.close(fd)
-            raise OutputPathError(f"{target} changed while it was being opened")
+    fd = _open_checked_regular_file(target)
     _refuse_unless_single_regular_file(fd, target)
     os.ftruncate(fd, 0)
     return os.fdopen(fd, "w", encoding="utf-8")

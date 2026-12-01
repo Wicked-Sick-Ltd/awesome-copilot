@@ -3,10 +3,12 @@
 import importlib.util
 import os
 import pathlib
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCAN_PY = (
     pathlib.Path(__file__).parents[1]
@@ -160,6 +162,65 @@ class CheckedOpenFallbackTests(unittest.TestCase):
             self.open_checked()
         self.assertEqual(self.startup.read_text(encoding="utf-8"), ORIGINAL)
 
+    def test_dangling_symlinked_report_file_is_refused(self):
+        (self.project / "docs" / "codebase").mkdir(parents=True)
+        outside = self.home / ".profile"
+        os.symlink(outside, self.project / REPORT)
+
+        with self.assertRaises(self.scan.OutputPathError):
+            self.open_checked()
+        self.assertFalse(outside.exists())
+
+    def test_exclusive_create_that_follows_a_dangling_link_is_refused(self):
+        """Windows O_CREAT|O_EXCL follows a dangling reparse point and creates the target."""
+        (self.project / "docs" / "codebase").mkdir(parents=True)
+        outside = self.home / ".profile"
+        link = self.project / REPORT
+        os.symlink(outside, link)
+        real_open = os.open
+        real_lstat = os.lstat
+        state = {"hidden": False}
+
+        def lstat(path, *args, **kwargs):
+            info = real_lstat(path, *args, **kwargs)
+            if (
+                not state["hidden"]
+                and os.path.basename(os.fsdecode(path)) == ".codebase-scan.txt"
+                and stat.S_ISLNK(info.st_mode)
+            ):
+                state["hidden"] = True
+                raise FileNotFoundError(path)
+            return info
+
+        def open_follows(path, flags, mode=0o777, *, dir_fd=None):
+            follows = (
+                dir_fd is None
+                and isinstance(path, (str, bytes, os.PathLike))
+                and flags & os.O_CREAT
+                and flags & os.O_EXCL
+            )
+            if follows:
+                try:
+                    info = real_lstat(path)
+                except OSError:
+                    info = None
+                if info is not None and stat.S_ISLNK(info.st_mode):
+                    return real_open(outside, flags, mode)
+            if dir_fd is None:
+                return real_open(path, flags, mode)
+            return real_open(path, flags, mode, dir_fd=dir_fd)
+
+        with (
+            mock.patch.object(self.scan.os, "lstat", lstat),
+            mock.patch.object(self.scan.os, "open", open_follows),
+        ):
+            with self.assertRaises(self.scan.OutputPathError):
+                self.open_checked()
+
+        self.assertTrue(state["hidden"])
+        self.assertFalse(outside.exists())
+        self.assertTrue(link.is_symlink())
+
     def test_symlinked_report_directory_is_refused(self):
         outside = self.home / "outside"
         outside.mkdir()
@@ -185,6 +246,16 @@ class CheckedOpenFallbackTests(unittest.TestCase):
             handle.write("report\n")
 
         self.assertEqual((self.project / REPORT).read_text(encoding="utf-8"), "report\n")
+
+    def test_new_report_is_created_inside_project(self):
+        (self.project / "docs" / "codebase").mkdir(parents=True)
+
+        with self.open_checked() as handle:
+            handle.write("report\n")
+
+        report = self.project / REPORT
+        self.assertEqual(report.read_text(encoding="utf-8"), "report\n")
+        self.assertFalse(report.is_symlink())
 
 
 if __name__ == "__main__":
