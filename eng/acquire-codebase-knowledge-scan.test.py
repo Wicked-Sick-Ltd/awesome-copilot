@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest import mock
+import unittest.mock
 
 SCAN_PY = (
     pathlib.Path(__file__).parents[1]
@@ -211,8 +211,8 @@ class CheckedOpenFallbackTests(unittest.TestCase):
             return real_open(path, flags, mode, dir_fd=dir_fd)
 
         with (
-            mock.patch.object(self.scan.os, "lstat", lstat),
-            mock.patch.object(self.scan.os, "open", open_follows),
+            unittest.mock.patch.object(self.scan.os, "lstat", lstat),
+            unittest.mock.patch.object(self.scan.os, "open", open_follows),
         ):
             with self.assertRaises(self.scan.OutputPathError):
                 self.open_checked()
