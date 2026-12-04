@@ -80,6 +80,12 @@ export async function createInstanceServer(options) {
             await pushState(rec, state);
             sendJson(res, 200, state);
         } catch (error) {
+            // The handler is async and nothing awaits it, so anything thrown here
+            // becomes an unhandled rejection that exits the extension process.
+            if (res.headersSent) {
+                res.destroy();
+                return;
+            }
             sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) });
         }
     });
