@@ -40,6 +40,8 @@ All query and search commands read from a local JSON cache. **You must generate 
 
 No project restore or build is needed for baseline coverage (Platform SDK + WinAppSDK). For additional NuGet packages, the project needs `dotnet restore` (which generates `project.assets.json`) or a `packages.config` file.
 
+The script pins the baseline WinAppSDK to the `Microsoft.WindowsAppSDK` version in the repo root's `Directory.Packages.props` or `packages.config`. Only plain NuGet versions (for example `1.6.250205002` or `1.7.0-preview1`) are used; floating versions, ranges, or any other value are ignored with a warning and the latest version is used instead.
+
 Cache is stored at `Generated Files\winmd-cache\`, deduplicated per-package+version.
 
 ### What gets indexed
