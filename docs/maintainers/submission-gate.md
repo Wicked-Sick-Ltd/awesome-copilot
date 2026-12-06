@@ -17,7 +17,7 @@ Tracking issue: [github/awesome-copilot#4184](https://github.com/github/awesome-
 ## How the gate works
 
 1. **Submission Gate** runs on every PR (`opened`, `synchronize`, `reopened`, `ready_for_review`, and `edited`, which covers a change of base branch) and on every review (`submitted`, `edited`, `dismissed`). It has no path filter, so it always runs. Its job is named `evaluate`, and it never fails: it is a read-only preview whose job summary shows the status table.
-2. It checks out the **base commit**, not the PR, and loads its logic and policy from there. The one exception is the bootstrap PR that introduces the gate: the base has no gate yet, so the gate from the PR is used and a warning is logged.
+2. It checks out the **base commit**, not the PR, and loads its logic and policy from there. If the base has no gate, it logs a warning and skips the preview instead of loading the gate from the PR.
 3. It lists the PR's changed files and picks the checks in `.github/submission-gate.yml` whose `branches` and `paths` match. These filters mirror each workflow's own `pull_request` trigger, and each includes the workflow file itself and the `eng/` scripts it runs, so a change to a check's implementation re-runs that check. The one exception is `validate-agentic-workflows-pr.yml`, which rejects any `.github/**` change and so can't trigger on its own file. `eng/submission-gate.test.mjs` fails if they drift apart.
 4. It polls the Actions runs for the PR head commit, every 30 seconds for up to 40 minutes. It stops early if a required check reports a contribution failure.
 5. When it starts and when it finishes, **Submission Gate Writer** runs through `workflow_run` with default-branch code. It rebuilds the evaluation from the GitHub API: it classifies the merge-risk tier, evaluates reviews against that tier's approval policy, and computes the PR state.
@@ -129,13 +129,16 @@ The status comment includes a collapsed "Why this tier" list with the reasons th
 
 | Tier | Required approvals |
 |---|---|
-| `merge-risk:low` | 1 approval from an owner of the changed resource: its domain pool, or the core pools for files outside every domain |
-| `merge-risk:medium` | 1 approval from a domain reviewer for the area touched |
-| `merge-risk:high` | 1 approval from a core maintainer |
+| `merge-risk:low` | 0. `require_owner` still names the owner pool when that pool is staffed |
+| `merge-risk:medium` | 0. `require_domain` still names the domain pool when that pool is staffed |
+| `merge-risk:high` | 0, and `require_core` is false, so neither a core maintainer nor an admin/maintain fallback is required |
+
+This fork set every tier to zero approvals on 21 Nov 2026. There is no human reviewer rota, and a required approval left every open pull request on `action_required`. The writer loads policy from the default branch, so a pull request that changes this policy still reports `action_required` until that change is on the default branch.
 
 How approvals are counted:
 
 - A reviewer's **latest** decisive review counts: `APPROVED`, `CHANGES_REQUESTED`, or `DISMISSED`. A later comment-only review does not reset an approval.
+- An approval only counts for the commit it was given on. After a new push, earlier approvals show as needing re-approval and the gate waits for an approval of the current head.
 - The PR author and bots never count.
 - An approval qualifies if the reviewer has write, maintain, or admin permission, or is listed in any pool in `.github/review-routing.yml`. If the permission lookup fails, the reviewer counts as having no permission. `author_association` is never used as a substitute.
 - Any outstanding `CHANGES_REQUESTED` from a qualified reviewer blocks the gate and sets the state to `requires-submitter-fixes`.
@@ -153,7 +156,7 @@ The core pool is `core-maintainers`. Its members also satisfy the domain and res
 If routing isn't staffed yet, the gate falls back instead of blocking:
 
 - **`.github/review-routing.yml` missing, or the matching domain pools empty:** any approver with write access satisfies the domain or resource-owner requirement. If the file exists but can't be parsed, or `pools` isn't a mapping, the gate fails instead of falling back, so a broken edit can't relax approvals.
-- **`core-maintainers` pool empty:** a high-risk PR needs its approval from a user with `admin` or `maintain` permission.
+- **`core-maintainers` pool empty:** high risk does not use that fallback. `require_core` is false, so an empty core pool does not demand an admin or maintain approval.
 
 The `submission-gate` check reports `action_required` ("Action required") rather than `failure` when the only thing blocking a PR is a missing approval, so it reads as "waiting for a reviewer" instead of a broken workflow. The check summary lists exactly what is missing. It still blocks merging like any non-passing required check. Failed checks and requested changes still report `failure`.
 
@@ -222,10 +225,10 @@ Commands use the same reader/writer split as the gate, so they work on PRs from 
 - **Reader/writer split.** The reader runs in the `pull_request` context with a read-only token. It never writes labels, comments, or checks. **Submission Gate Writer** runs on `workflow_run`, hourly `schedule`, and `workflow_dispatch` with default-branch code. It rebuilds the whole evaluation from the GitHub API, so it doesn't trust artifacts from PR runs. It maps a run to a PR only when the head SHA, head repository, head branch, and base repository all match.
 - **The writer publishes the required check.** `pull_request` workflows load their YAML from the PR merge ref, so a PR could replace a `pull_request` job named `submission-gate` with one that always passes. The writer therefore publishes `submission-gate` itself through the Checks API, stamped with `external_id: submission-gate-writer`. Any other `submission-gate` check run on the head commit is treated as tampering: the PR becomes `merge-risk:high`, the gate fails with a "Gate integrity" contribution failure, and the writer publishes a newer failing run so its result is the latest.
 - **`external_id` is a marker, not proof of origin.** Any workflow with `checks: write` could create a run with the same `external_id`. Fork PRs get a read-only token and can't, but a push-triggered workflow on a same-repository branch could. On every run and on the hourly sweep, the writer overwrites any copy of its check that claims success while its own evaluation fails, and logs the correction. The durable fix is a maintainer follow-up: publish the check from a dedicated GitHub App and pin the ruleset's required check to that app, and require Code Owner review for `.github/**`.
-- **Only trusted code runs.** No workflow here executes PR code with a write token. The gate loads its logic from the base commit, except in the bootstrap case described above, which still has only a read-only token. The writer and command workflows check out the default branch and install dependencies with `npm ci --ignore-scripts`.
+- **Only trusted code runs.** No workflow here executes PR code with a write token. The gate loads its logic from the base commit. **Validate Submission Gate** runs the gate module, its tests, and dependencies from the base commit too; only `.github/submission-gate.yml`, `.github/risk-tiers.yml`, `.github/review-routing.yml`, and `.github/workflows/*` come from the PR, read as regular-file blobs from git objects. The writer and command workflows check out the default branch and install dependencies with `npm ci --ignore-scripts`.
 - **Contributor reputation artifact.** It is used only as a raise-only signal. It must match schema `contributor-check-result/v1` and the PR head SHA. If the `pr-check` job succeeded but the artifact is missing or unreadable, the gate records an infrastructure failure and blocks until a later sweep reads it, so a lost `HIGH` signal can't lower the tier.
 - **Untrusted text.** Comment bodies are never interpolated into scripts: the reader passes them through environment variables, and the writer re-reads them from the API. Reviewer logins, check names, and details are sanitized before they go into markdown.
-- **Tampering with other checks.** A PR can also edit the validation workflows the gate waits for. Any such edit touches `.github/**`, which makes the PR `merge-risk:high`: 1 approval from a core maintainer. The writer computes that tier from default-branch code.
+- **Tampering with other checks.** A PR can also edit the validation workflows the gate waits for. Any such edit touches `.github/**`, which makes the PR `merge-risk:high`. On this fork that tier requires no approvals. The writer computes that tier from default-branch code.
 - **Check source.** Check runs created with `GITHUB_TOKEN` belong to the GitHub Actions app, the same app as `pull_request` jobs. Requiring `submission-gate` from GitHub Actions in the ruleset blocks other apps and commit statuses; impostor detection covers jobs in the same app.
 - **Events.** Check runs created with `GITHUB_TOKEN` don't trigger `check_run` workflows. Automation that reacts to the gate should listen for `workflow_run` on **Submission Gate Writer**.
 - **Rate limits.** The hourly writer sweep refreshes at most 60 open PRs updated in the last 30 days, so a large backlog stays within API rate limits.
@@ -236,7 +239,7 @@ These steps need repository-admin action and are not done by automation:
 
 - **Require `submission-gate`** in the `main` ruleset, with GitHub Actions as the source. The writer publishes this check after this change merges; until then no PR reports it.
 - **Create the new labels** by running the **Setup Repository Labels** workflow: `awaiting-automation`, `review-in-progress`, `merge-risk:*`.
-- **Staff the pools** in `.github/review-routing.yml` so the domain and core requirements stop using fallbacks.
+- **Staff the pools** in `.github/review-routing.yml` only if this fork should start requiring domain or resource-owner reviews again. The approval count is already 0, and `require_core` is false, so staffing `core-maintainers` does not add a high-tier approval. Staffing a domain pool does start requiring that pool's reviewer, because `require_domain` and `require_owner` are still set.
 - **Harden the check source:** publish `submission-gate` from a dedicated GitHub App and require it from that app in the ruleset, so no other workflow can post a matching check.
 - **Require Code Owner review** for `.github/**` once Phase 1's `CODEOWNERS` lands.
 - **Fix PR Quality Signal auth:** add `copilot-requests: write` to `.github/workflows/pr-quality-signal.md` and recompile with gh-aw v0.88.8.
