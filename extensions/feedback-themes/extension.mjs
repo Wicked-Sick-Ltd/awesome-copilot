@@ -138,6 +138,12 @@ const server = http.createServer((req, res) => {
 });
 
 async function handleRequest(req, res) {
+  const expectedHost = `127.0.0.1:${getPort()}`;
+  if (String(req.headers.host || "").toLowerCase() !== expectedHost) {
+    res.writeHead(403);
+    res.end("Forbidden");
+    return;
+  }
   let url;
   try {
     url = new URL(req.url, "http://127.0.0.1");
