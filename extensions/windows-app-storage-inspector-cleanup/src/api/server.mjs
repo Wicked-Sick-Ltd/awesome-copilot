@@ -17,6 +17,12 @@ function sendJson(response, statusCode, value) {
 }
 
 const CLIENT_ERROR_MESSAGES = {
+    "analyzer_unknown": "Select an available analyzer.",
+    "cleanup_known_folders_unavailable": "Protected Windows folders could not be resolved. Cleanup cannot proceed safely.",
+    "cleanup_protected_path_unavailable": "A protected path could not be checked. Cleanup cannot proceed safely.",
+    "folder_explanation_empty": "No folder explanation was returned. Try requesting it again.",
+    "folder_explanation_invalid": "The folder explanation was invalid. Try requesting it again.",
+    "scan_roots_required": "Select at least one storage root to scan.",
     "analyzer_command_unknown": "Select an available analyzer command.",
     "analyzer_command_cancellation_failed": "The analyzer command could not be cancelled. Check its status before trying again.",
     "analyzer_command_cancellation_unavailable": "This analyzer command cannot be cancelled. Wait for it to finish.",
