@@ -18,7 +18,7 @@ function sendJson(response, statusCode, value) {
 
 const CLIENT_ERROR_MESSAGES = {
     "categorizer_input_invalid": "Provide valid categorizer fields within the allowed length.",
-    "categorizer_path_invalid": "Categorizer path must be absolute",
+    "categorizer_path_invalid": "Categorizer path must be absolute and refer to a regular file or folder, without symbolic links or junctions.",
     "categorizer_path_not_allowed": "Categorizer path must be inside a scanned storage root",
     "categorizer_duplicate": "This path already has a custom categorizer",
     "categorizer_unknown": "Custom categorizer was not found",
