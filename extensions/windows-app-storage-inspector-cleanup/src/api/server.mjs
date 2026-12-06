@@ -16,10 +16,58 @@ function sendJson(response, statusCode, value) {
     response.end(JSON.stringify(value));
 }
 
+const CLIENT_ERROR_MESSAGES = {
+    "categorizer_input_invalid": "Provide valid categorizer fields within the allowed length.",
+    "categorizer_path_invalid": "Categorizer path must be absolute",
+    "categorizer_path_not_allowed": "Categorizer path must be inside a scanned storage root",
+    "categorizer_duplicate": "This path already has a custom categorizer",
+    "categorizer_unknown": "Custom categorizer was not found",
+    "categorizer_store_invalid": "The saved categorizers could not be loaded.",
+    "cleanup_known_folders_invalid": "Known folder paths must be an array",
+    "cleanup_selection_required": "Select at least one cleanup candidate",
+    "cleanup_no_valid_candidates": "None of the selected files passed cleanup validation",
+    "cleanup_confirmation_required": "Explicit cleanup confirmation is required",
+    "cleanup_preview_expired": "Cleanup preview expired; create a new preview",
+    "inspection_path_required": "A storage item path is required",
+    "inspection_path_not_allowed": "The selected item must be inside a scanned storage root",
+    "inspection_path_invalid": "The selected item must be a regular file or folder",
+    "scan_results_unavailable": "Run a scan before requesting results or cleanup.",
+    "cleanup_safety_input_invalid": "Select a cleanup safety setting to update",
+    "cleanup_safety_scan_running": "Wait for the current scan to finish before changing cleanup safety",
+    "cleanup_safety_acknowledgement_required": "Acknowledge the direct cleanup risk before enabling file removal",
+    "scan_already_running": "Wait for the current scan to finish.",
+    "cleanup_in_progress": "Wait for the active cleanup operation to finish before scanning",
+    "scan_roots_unavailable": "No requested scan roots are available",
+    "scan_not_running": "There is no running scan to cancel",
+    "cleanup_safety_disabled": "Direct cleanup is disabled. Enable it in the Cleanup safety panel and acknowledge the risk before removing files.",
+    "cleanup_source_invalid": "Cleanup source must be scan or analyzer",
+    "cleanup_already_running": "Wait for the active cleanup operation to finish",
+    "cleanup_preview_unknown": "Cleanup preview was not found; create a new preview",
+    "cleanup_candidate_changed": "The selected item changed. Run a new scan and create a new preview.",
+    "categorizer_limit_reached": "The custom categorizer limit has been reached. Remove one before adding another.",
+    "categorizer_path_unavailable": "The categorizer path could not be accessed. Check that it exists and is readable.",
+    "cleanup_root_changed": "The cleanup root changed. Run a new scan and create a new preview.",
+    "cleanup_entry_type_changed": "The selected item type changed. Create a new preview.",
+    "cleanup_path_not_allowed": "The selected path is outside approved scan roots.",
+    "cleanup_path_protected": "The selected path is protected from cleanup.",
+    "cleanup_path_analyzer_managed": "Use the custom analyzer for this managed path.",
+    "cleanup_path_unavailable": "The cleanup candidate could not be accessed. Check permissions and create a new preview.",
+    "cleanup_reparse_point_not_allowed": "Cleanup paths must not contain symbolic links or junctions.",
+    "cleanup_selection_too_large": "Select fewer cleanup candidates and try again.",
+    "cleanup_candidate_unknown": "A selected candidate was not found. Create a new preview.",
+    "inspection_path_unavailable": "The selected item could not be accessed. Check that it exists and is readable.",
+    "inspection_root_unavailable": "The scanned storage root could not be accessed. Run a new scan.",
+    "scan_scope_invalid": "Select a supported scan scope.",
+    "request_too_large": "Request body is too large.",
+    "request_json_invalid": "Request body must contain valid JSON.",
+    "windows_only": "Storage inspection is available on Windows only."
+};
+
 function sendError(response, error) {
     sendJson(response, error.statusCode ?? 400, {
         code: error.code ?? "storage_inspector_error",
-        message: "Storage request could not be completed.",
+        message: Object.hasOwn(CLIENT_ERROR_MESSAGES, error.code)
+            ? CLIENT_ERROR_MESSAGES[error.code] : "Storage request could not be completed.",
     });
 }
 

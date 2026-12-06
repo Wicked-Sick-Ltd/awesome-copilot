@@ -28,15 +28,29 @@ test("storage responses keep error codes without exposing exception messages", a
   const platform = Object.getOwnPropertyDescriptor(process, "platform");
   Object.defineProperty(process, "platform", { ...platform, value: "win32" });
   let server;
+  let code = "EACCES";
   try {
     server = await startCanvasServer({
       subscribe: () => () => {},
-      getState: () => { throw Object.assign(new Error("internal-storage-marker"), { code: "EACCES" }); },
+      getState: () => { throw Object.assign(new Error("internal-storage-marker"), { code }); },
     });
     const url = new URL(server.url);
     url.pathname = "/api/state";
     const response = await fetch(url);
     assert.deepEqual(await response.json(), { code: "EACCES", message: "Storage request could not be completed." });
+    for (const [expectedCode, guidance] of [
+      ["categorizer_duplicate", /already has a custom categorizer/],
+      ["cleanup_preview_unknown", /create a new preview/],
+      ["cleanup_safety_disabled", /Enable it in the Cleanup safety panel/],
+      ["cleanup_path_unavailable", /Check permissions and create a new preview/],
+      ["__proto__", /Storage request could not be completed/],
+    ]) {
+      code = expectedCode;
+      const body = await (await fetch(url)).json();
+      assert.equal(body.code, code);
+      assert.match(body.message, guidance);
+      assert.doesNotMatch(body.message, /internal-storage-marker/);
+    }
   } finally {
     if (server) await server.close();
     Object.defineProperty(process, "platform", platform);
