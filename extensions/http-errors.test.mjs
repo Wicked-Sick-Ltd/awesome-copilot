@@ -149,6 +149,19 @@ test("artifact responses mask filesystem exceptions and preserve explicit client
     const missing = await fetch(new URL("/not-a-route", entry.url));
     assert.equal(missing.status, 404);
     assert.equal((await missing.json()).error, "Route not found.");
+    for (const [repository, status, message] of [
+      [{ toString: null }, 500, "Artifact request could not be completed."],
+      ["invalid", 400, "Repository must use the owner/name format."],
+      ["../example", 400, "Repository owner and name cannot be dot segments."],
+    ]) {
+      const favorite = await fetch(new URL("/api/repositories/favorite", entry.url), {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-pr-artifact-explorer-token": entry.token },
+        body: JSON.stringify({ repository, favorite: true }),
+      });
+      assert.equal(favorite.status, status);
+      assert.deepEqual(await favorite.json(), { error: message, status });
+    }
     const hooks = registerHooks({
       resolve(specifier, context, next) {
         if (specifier === "./cache.mjs" && context.parentURL?.endsWith("preview.mjs?error-response-test")) {

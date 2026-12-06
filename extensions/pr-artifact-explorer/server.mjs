@@ -53,6 +53,7 @@ import {
   requiresCapabilityToken,
 } from "./security.mjs";
 import {
+  PreferenceInputError,
   loadPrefs,
   normalizeRepository,
   rememberRepository,
@@ -506,14 +507,7 @@ async function handleApi(req, res, entry, url) {
       throw new HttpError(400, "favorite must be a boolean.");
     }
     const prefs = await loadPrefs();
-    try {
-      setFavoriteRepository(prefs, body.repository, body.favorite);
-    } catch (error) {
-      throw new HttpError(
-        400,
-        error instanceof Error ? error.message : "Repository could not be favorited.",
-      );
-    }
+    setFavoriteRepository(prefs, body.repository, body.favorite);
     return sendJson(res, 200, await savePrefs(prefs));
   }
 
@@ -891,11 +885,15 @@ async function handleRequest(req, res, entry) {
     const status =
       error instanceof HttpError
         ? error.status
+        : error instanceof PreferenceInputError
+          ? 400
         : error instanceof GitHubApiError
           ? error.status
           : 500;
     sendJson(res, status, {
-      error: error instanceof HttpError ? error.message : artifactErrorMessage(error),
+      error: error instanceof HttpError || error instanceof PreferenceInputError
+        ? error.message
+        : artifactErrorMessage(error),
       status,
     });
   }
