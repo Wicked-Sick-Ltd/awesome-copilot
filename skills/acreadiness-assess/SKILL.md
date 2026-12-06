@@ -25,10 +25,10 @@ This skill is the *Measure* step in AgentRC's **Measure → Generate → Maintai
    npx -y github:microsoft/agentrc#f0ff6f36edb712b1744995d9bbc654f8277d642f readiness --json [--policy <source>] [--per-area]
    ```
    The `#f0ff6f36edb712b1744995d9bbc654f8277d642f` suffix pins AgentRC to the exact commit of its `v2.1.0` release. Run the command exactly as written: never drop the suffix, never replace it with a branch or tag name (such as `#main` or `#v2.1.0`), and never substitute `npx agentrc` or `npx @microsoft/agentrc`. Branches, tags, and registry versions can be repointed; a full commit SHA cannot.
-   The `CommandResult<T>` JSON envelope is your input for the next step.
+   The `CommandResult<T>` JSON envelope is your input for the next step. Save it to a file in the OS temp directory (not in the repository).
 
-4. **Hand off to the `ai-readiness-reporter` custom agent** to interpret the JSON and produce `reports/index.html`. The agent renders via the bundled template `report-template.html` (shipped alongside this skill) so every report has an identical look & feel. The agent:
-   - Reads the bundled `report-template.html` and substitutes placeholders with real data.
+4. **Hand off to the `ai-readiness-reporter` custom agent** to interpret the JSON and produce `reports/index.html`. The agent renders the bundled template `report-template.html` with the bundled `render-report.mjs` (both shipped alongside this skill) so every report has an identical look & feel. The agent:
+   - Writes its interpretation (scores, pillar text, policy summary, plan rows) to a values JSON file in the OS temp directory and runs `node render-report.mjs --values <values.json> --raw <agentrc.json> --out reports/index.html`. The renderer encodes every value for the place it lands, including the embedded AgentRC JSON. Never fill in the template by hand or with string replacement: scan output and repository text can contain markup that would run when the report is opened.
    - Inlines all CSS, ships a single static file (works under `file://`).
    - Renders maturity level, overall score, grade, pass-rate vs threshold.
    - Breaks down all 9 pillars across **Repo Health** (8) and **AI Setup** (1) with *what it measures*, *why it matters for AI*, *current state*, and *a specific recommendation*.
