@@ -6,6 +6,7 @@ import { registerHooks } from "node:module";
 import { promises as fs } from "node:fs";
 import test from "node:test";
 import { createInstanceServer } from "./modernization-workflow/lib/server.mjs";
+import { configureWorkflow, setStepStatus } from "./modernization-workflow/lib/state.mjs";
 import { startCanvasServer } from "./windows-app-storage-inspector-cleanup/src/api/server.mjs";
 
 test("workflow responses do not expose parser exception details", async () => {
@@ -39,6 +40,81 @@ test("storage responses keep error codes without exposing exception messages", a
   } finally {
     if (server) await server.close();
     Object.defineProperty(process, "platform", platform);
+  }
+});
+
+test("workflow validation responses retain actionable messages", async () => {
+  const workspace = await mkdtemp(join(tmpdir(), "ab14-validation-"));
+  const rec = await createInstanceServer({
+    workspace, stateId: "default", initialConfig: {},
+    onConfigure: input => configureWorkflow(workspace, "default", input),
+    onSetStep: (step, status) => setStepStatus(workspace, "default", step, status),
+  });
+  try {
+    const html = await (await fetch(rec.url)).text();
+    const token = JSON.parse(html.match(/const TOKEN=("[^"]+");/)[1]);
+    for (const [path, body, message] of [
+      ["configure", { language: "invalid" }, "Language must be auto, dotnet, java, or cpp."],
+      ["configure", { delegate: "invalid" }, "Execution must be local or cloud."],
+      ["configure", { goal: "" }, "Source and modernization goal are required."],
+      ["configure", { planName: "invalid/name" }, "Plan name must contain only letters, numbers, dots, underscores, and hyphens."],
+      ["step", { step: "invalid", status: "pending" }, "Unknown workflow step."],
+      ["step", { step: "assess", status: "invalid" }, "Unknown step status."],
+    ]) {
+      const response = await fetch(new URL(`/api/${path}`, rec.url), {
+        method: "POST", headers: { "x-canvas-token": token }, body: JSON.stringify(body),
+      });
+      assert.equal(response.status, 400);
+      assert.deepEqual(await response.json(), { error: message });
+    }
+    const invalid = await fetch(new URL("/api/configure", rec.url), {
+      method: "POST", headers: { "x-canvas-token": token }, body: "internal-parser-marker",
+    });
+    assert.deepEqual(await invalid.json(), { error: "Request body is not valid JSON." });
+  } finally {
+    await new Promise(resolve => rec.server.close(resolve));
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+test("GitHub failures retain safe guidance without exposing upstream details", async () => {
+  const root = await mkdtemp(join(tmpdir(), "ab14-github-"));
+  const previous = process.env.COPILOT_HOME;
+  process.env.COPILOT_HOME = root;
+  const { GitHubApiError } = await import("./pr-artifact-explorer/github.mjs");
+  const key = Symbol.for("ab14-test-github-error");
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      if (specifier === "./accounts.mjs" && context.parentURL?.endsWith("server.mjs?github-error-test")) {
+        return { shortCircuit: true, url: "data:text/javascript," + encodeURIComponent(`
+          export function resolveAccounts() { throw globalThis[Symbol.for("ab14-test-github-error")]; }
+          export function invalidateAccounts() {}
+        `) };
+      }
+      return next(specifier, context);
+    },
+  });
+  let api;
+  try { api = await import("./pr-artifact-explorer/server.mjs?github-error-test"); }
+  finally { hooks.deregister(); }
+  const entry = await api.startInstance("github-error-test", null);
+  try {
+    for (const [status, expected] of [[401, /Select a usable GitHub account/], [502, /Try again later/]]) {
+      globalThis[key] = new GitHubApiError("internal-upstream-marker", status);
+      const response = await fetch(new URL("/api/accounts", entry.url), {
+        headers: { "x-pr-artifact-explorer-token": entry.token },
+      });
+      assert.equal(response.status, status);
+      const body = await response.json();
+      assert.match(body.error, expected);
+      assert.doesNotMatch(body.error, /internal-upstream-marker/);
+    }
+  } finally {
+    delete globalThis[key];
+    await api.stopInstance("github-error-test");
+    if (previous === undefined) delete process.env.COPILOT_HOME;
+    else process.env.COPILOT_HOME = previous;
+    await rm(root, { recursive: true, force: true });
   }
 });
 

@@ -894,7 +894,15 @@ async function handleRequest(req, res, entry) {
           ? error.status
           : 500;
     sendJson(res, status, {
-      error: error instanceof HttpError ? error.message : "Artifact request could not be completed.",
+      error: error instanceof HttpError ? error.message
+        : error instanceof GitHubApiError ? ({
+          401: "Select a usable GitHub account and try again.",
+          403: "GitHub denied this request. Check account access and API limits.",
+          404: "The requested GitHub resource was not found or is not accessible.",
+          422: "GitHub could not process the request. Check the supplied values.",
+          429: "GitHub rate limit reached. Try again later.",
+        }[status] ?? "GitHub could not complete the request. Try again later.")
+        : "Artifact request could not be completed.",
       status,
     });
   }
