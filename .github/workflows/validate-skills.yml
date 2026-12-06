@@ -8,6 +8,7 @@ on:
       - "eng/validate-skills.mjs"
       - "eng/yaml-parser.mjs"
       - "eng/webmcpify-skill.test.mjs"
+      - "eng/aspire-skill-install.test.mjs"
       - ".github/workflows/validate-skills.yml"
 
 permissions:
@@ -37,3 +38,6 @@ jobs:
 
       - name: Test webmcpify skill instructions
         run: node --test eng/webmcpify-skill.test.mjs
+
+      - name: Check Aspire skill CLI install guidance
+        run: node --test eng/aspire-skill-install.test.mjs
