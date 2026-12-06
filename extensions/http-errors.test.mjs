@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { registerHooks } from "node:module";
 import { promises as fs } from "node:fs";
 import test from "node:test";
@@ -207,10 +207,14 @@ test("APNG responses hide unexpected filesystem errors", async () => {
   }
   const canvas = globalThis[key];
   delete globalThis[key];
-  const context = { instanceId: "ab14-errors", input: { projectId: "ab14-errors" } };
-  const opened = await canvas.open(context);
+  const artifacts = new URL("./apng-studio/artifacts/", import.meta.url);
+  await mkdir(artifacts, { recursive: true });
+  const projectDir = await mkdtemp(new URL("ab14-", artifacts));
+  const projectId = basename(projectDir);
+  const context = { instanceId: projectId, input: { projectId } };
   const readFile = fs.readFile;
   try {
+    const opened = await canvas.open(context);
     fs.readFile = async () => { throw new Error("internal-apng-marker"); };
     const response = await fetch(opened.url);
     assert.equal(response.status, 500);
@@ -218,6 +222,6 @@ test("APNG responses hide unexpected filesystem errors", async () => {
   } finally {
     fs.readFile = readFile;
     await canvas.onClose(context);
-    await rm(new URL("./apng-studio/artifacts/ab14-errors", import.meta.url), { recursive: true, force: true });
+    await rm(projectDir, { recursive: true, force: true });
   }
 });

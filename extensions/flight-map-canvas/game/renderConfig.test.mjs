@@ -39,6 +39,24 @@ test("config loading tolerates an own hasOwnProperty setting", () => {
   assert.equal(context.RenderConfig.get().cloud.opacity, 0.6);
 });
 
+test("config loaders replace scalar intermediates before merging", () => {
+  for (const injected of [true, false]) {
+    const context = loadConfig('{"map":{"maxTiles":{"toString":{"ab14":true}}},"cloud":{"enabled":{"valueOf":{"ab14":true}}}}', injected);
+    assert.equal(vm.runInContext("Number.prototype.toString.ab14", context), undefined);
+    assert.equal(vm.runInContext("Boolean.prototype.valueOf.ab14", context), undefined);
+    assert.equal(context.RenderConfig.get().map.maxTiles.toString.ab14, true);
+  }
+});
+
+test("set replaces scalar intermediates before descending", () => {
+  const context = loadConfig("{}");
+  context.RenderConfig.set("map.maxTiles.toString.ab14", true);
+  context.RenderConfig.set("cloud.enabled.valueOf.ab14", true);
+  assert.equal(vm.runInContext("Number.prototype.toString.ab14", context), undefined);
+  assert.equal(vm.runInContext("Boolean.prototype.valueOf.ab14", context), undefined);
+  assert.equal(context.RenderConfig.get().map.maxTiles.toString.ab14, true);
+});
+
 test("set rejects prototype path segments before changing any configuration", () => {
   const context = loadConfig("{}");
   const original = JSON.stringify(context.RenderConfig.get());

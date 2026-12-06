@@ -53,7 +53,7 @@ var RenderConfig = (function () {
             if (!Object.prototype.hasOwnProperty.call(source, key)) continue;
             if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
             if (source[key] && typeof source[key] === 'object' && !Array.isArray(source[key])) {
-                if (!Object.prototype.hasOwnProperty.call(target, key) || !target[key]) target[key] = {};
+                if (!Object.prototype.hasOwnProperty.call(target, key) || !target[key] || typeof target[key] !== 'object' || Array.isArray(target[key])) target[key] = {};
                 merge(target[key], source[key]);
             } else {
                 target[key] = source[key];
@@ -117,7 +117,7 @@ var RenderConfig = (function () {
         })) throw new Error('Invalid config path.');
         var obj = config;
         for (var i = 0; i < keys.length - 1; i++) {
-            if (!Object.prototype.hasOwnProperty.call(obj, keys[i]) || !obj[keys[i]]) obj[keys[i]] = {};
+            if (!Object.prototype.hasOwnProperty.call(obj, keys[i]) || !obj[keys[i]] || typeof obj[keys[i]] !== 'object' || Array.isArray(obj[keys[i]])) obj[keys[i]] = {};
             obj = obj[keys[i]];
         }
         obj[keys[keys.length - 1]] = value;
