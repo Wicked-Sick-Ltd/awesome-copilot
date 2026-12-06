@@ -42,11 +42,11 @@ Output:
     this sheet" sections are created.
 
 Limits:
-  A workbook is refused, before anything is decompressed or written, when
-  the .xlsx file is larger than 64 MiB, has more than 4096 zip members, uses
-  a compression method other than stored/deflate, or would decompress to
-  more than 32 MiB in total. Workbooks with more than 32 image references,
-  or whose referenced images add up to more than 32 MiB, are refused too.
+  Each conversion may decompress at most MAX_MEMBER_UNCOMPRESSED_BYTES from
+  any one zip member and MAX_TOTAL_UNCOMPRESSED_BYTES in total, and write at
+  most MAX_IMAGES_PER_SHEET images per sheet and MAX_IMAGES_PER_WORKBOOK in
+  total. A workbook over a limit fails before any output for it is deleted
+  or written.
 
 Exit codes:
   0 - all requested conversions succeeded
@@ -61,7 +61,6 @@ import re
 import shutil
 import sys
 import zipfile
-import zlib
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -70,16 +69,6 @@ EXIT_CONVERSION_FAILED = 1
 EXIT_MISSING_DEPENDENCY = 2
 EXIT_INVALID_INPUT = 3
 
-MAX_PACKAGE_BYTES = 64 * 1024 * 1024
-MAX_MEMBERS = 4096
-MAX_MEMBER_BYTES = 32 * 1024 * 1024
-MAX_TOTAL_BYTES = 32 * 1024 * 1024
-MAX_IMAGES = 32
-_READ_CHUNK = 64 * 1024
-# zipfile only bounds per-call output for deflate; bzip2/lzma chunks expand
-# without limit, and OPC packages may only use these two methods anyway.
-_ALLOWED_COMPRESSION = (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
-
 _REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
 _MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 _R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -87,6 +76,84 @@ _A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
 
 # Matches MarkItDown's per-sheet heading, e.g. "## Sheet1"
 _SHEET_HEADER_RE = re.compile(r"^## (.+)$", re.MULTILINE)
+
+MAX_MEMBER_UNCOMPRESSED_BYTES = 16 * 1024 * 1024
+MAX_TOTAL_UNCOMPRESSED_BYTES = 32 * 1024 * 1024
+MAX_IMAGES_PER_SHEET = 64
+MAX_IMAGES_PER_WORKBOOK = 1024
+
+# ZipExtFile.read(n) decompresses at most max(n, 4096) bytes per step for
+# stored and deflated members only; bzip2 and LZMA decompress unbounded.
+_READ_CHUNK_BYTES = 64 * 1024
+_READABLE_COMPRESSION = (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+
+
+class ConversionBudgetError(Exception):
+    """The workbook needs more decompression or output than one conversion
+    is allowed."""
+
+
+class _BudgetedZip:
+    """Reads members of one open ZipFile, charging their uncompressed bytes
+    to a single budget shared by everything in one conversion."""
+
+    def __init__(self, archive: zipfile.ZipFile):
+        self.archive = archive
+        self.names = set(archive.namelist())
+        self._used = 0
+        self._cache = {}
+
+    def read(self, name: str) -> bytes:
+        """Return the member's bytes, charging them again on every call so
+        repeated references to one part cannot multiply work for free."""
+        data = self._cache.get(name)
+        if data is None:
+            return self._decompress(name)
+        if self._used + len(data) > MAX_TOTAL_UNCOMPRESSED_BYTES:
+            raise ConversionBudgetError(
+                f"reading {name} again would exceed {MAX_TOTAL_UNCOMPRESSED_BYTES} bytes in total"
+            )
+        self._used += len(data)
+        return data
+
+    def read_once(self, name: str) -> bytes:
+        """Return the member's bytes, charging them only if not yet read."""
+        data = self._cache.get(name)
+        if data is None:
+            return self._decompress(name)
+        return data
+
+    def _decompress(self, name: str) -> bytes:
+        info = self.archive.getinfo(name)
+        if info.compress_type not in _READABLE_COMPRESSION:
+            raise ConversionBudgetError(
+                f"{name} uses unsupported zip compression method {info.compress_type}"
+            )
+        if info.file_size > MAX_MEMBER_UNCOMPRESSED_BYTES:
+            raise ConversionBudgetError(
+                f"{name} is {info.file_size} bytes uncompressed; "
+                f"the limit per part is {MAX_MEMBER_UNCOMPRESSED_BYTES}"
+            )
+        if self._used + info.file_size > MAX_TOTAL_UNCOMPRESSED_BYTES:
+            raise ConversionBudgetError(
+                f"reading {name} would decompress more than "
+                f"{MAX_TOTAL_UNCOMPRESSED_BYTES} bytes in total"
+            )
+        chunks = []
+        size = 0
+        with self.archive.open(info) as member:
+            while True:
+                chunk = member.read(_READ_CHUNK_BYTES)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > info.file_size:
+                    raise ConversionBudgetError(f"{name} is larger than its declared size")
+                chunks.append(chunk)
+        self._used += size
+        data = b"".join(chunks)
+        self._cache[name] = data
+        return data
 
 
 def _import_markitdown():
@@ -104,157 +171,6 @@ def _import_markitdown():
         sys.exit(EXIT_MISSING_DEPENDENCY)
 
 
-class PackageLimitError(ValueError):
-    """The .xlsx exceeds one of the MAX_* limits and was not converted."""
-
-
-def _check_archive_shape(f) -> None:
-    """Refuse oversized files, and files with more central directory records
-    than MAX_MEMBERS, before zipfile parses them. Every record zipfile parses
-    starts with this signature, so the count bounds the ZipInfo objects it
-    builds (roughly 6x the central directory size in memory)."""
-    signature = b"PK\x01\x02"
-    records = 0
-    size = 0
-    tail = b""
-    while True:
-        chunk = f.read(_READ_CHUNK)
-        if not chunk:
-            break
-        size += len(chunk)
-        if size > MAX_PACKAGE_BYTES:
-            raise PackageLimitError(f"file is larger than {MAX_PACKAGE_BYTES} bytes")
-        window = tail + chunk
-        records += window.count(signature)
-        tail = window[-(len(signature) - 1):]
-        if records > MAX_MEMBERS:
-            raise PackageLimitError(f"more than {MAX_MEMBERS} zip members")
-    f.seek(0)
-
-
-def _load_package(xlsx_path: Path) -> dict:
-    """Open xlsx_path once and return {member_name: bytes} for every file
-    member. Sizes declared in the central directory are checked before
-    anything is decompressed, and members are then decompressed in bounded
-    chunks against the same limits, because a declared size can lie and
-    ZipFile.read() would inflate up to 2 GiB of a lying deflate member in a
-    single call. Everything downstream works from the returned members, never
-    from xlsx_path again."""
-    with open(xlsx_path, "rb") as f:
-        _check_archive_shape(f)
-        return _read_members(f)
-
-
-def _read_members(f) -> dict:
-    members = {}
-    try:
-        with zipfile.ZipFile(f) as z:
-            infos = z.infolist()
-            seen = set()
-            declared_total = 0
-            for info in infos:
-                if info.filename in seen:
-                    raise PackageLimitError(f"duplicate zip member {info.filename!r}")
-                seen.add(info.filename)
-                if info.flag_bits & 0x1:
-                    raise PackageLimitError(f"zip member {info.filename!r} is encrypted")
-                if info.compress_type not in _ALLOWED_COMPRESSION:
-                    raise PackageLimitError(
-                        f"zip member {info.filename!r} uses unsupported "
-                        f"compression method {info.compress_type}"
-                    )
-                if info.file_size > MAX_MEMBER_BYTES:
-                    raise PackageLimitError(
-                        f"zip member {info.filename!r} would decompress to "
-                        f"{info.file_size} bytes (limit {MAX_MEMBER_BYTES})"
-                    )
-                declared_total += info.file_size
-                if declared_total > MAX_TOTAL_BYTES:
-                    raise PackageLimitError(
-                        f"package would decompress to more than {MAX_TOTAL_BYTES} bytes"
-                    )
-
-            total = 0
-            for info in infos:
-                if info.is_dir():
-                    continue
-                chunks = []
-                size = 0
-                with z.open(info) as member:
-                    while True:
-                        chunk = member.read(_READ_CHUNK)
-                        if not chunk:
-                            break
-                        size += len(chunk)
-                        total += len(chunk)
-                        if size > MAX_MEMBER_BYTES or total > MAX_TOTAL_BYTES:
-                            raise PackageLimitError(
-                                f"zip member {info.filename!r} decompressed past the size limit"
-                            )
-                        chunks.append(chunk)
-                members[info.filename] = b"".join(chunks)
-    except (EOFError, zlib.error, RuntimeError, NotImplementedError) as exc:
-        raise zipfile.BadZipFile(str(exc)) from exc
-    return members
-
-
-def _package_stream(members) -> io.BytesIO:
-    """Re-pack validated members into a fresh archive whose declared sizes
-    are the real ones, so MarkItDown's own full-member reads stay bounded."""
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
-        for name, data in members.items():
-            z.writestr(name, data)
-    buf.seek(0)
-    return buf
-
-
-def _check_image_budget(members) -> None:
-    """Refuse packages whose image references, in any XML part, exceed
-    MAX_IMAGES or add up to more than MAX_TOTAL_BYTES. openpyxl reads a
-    chartsheet drawing's image once per reference even in read-only mode, so
-    one member referenced many times is charged every time."""
-    count = 0
-    total = 0
-    for part, data in members.items():
-        if not part.lower().endswith(".xml"):
-            continue
-        try:
-            root = ET.fromstring(data)
-        except ET.ParseError:
-            continue
-        rels = None
-        part_dir, part_file = posixpath.split(part)
-        for blip in root.iter(f"{{{_A_NS}}}blip"):
-            rid = blip.get(f"{{{_R_NS}}}embed") or blip.get(f"{{{_R_NS}}}link")
-            if not rid:
-                continue
-            if rels is None:
-                rels = {}
-                rels_xml = members.get(posixpath.join(part_dir, "_rels", part_file + ".rels"))
-                try:
-                    rels_root = ET.fromstring(rels_xml) if rels_xml is not None else None
-                except ET.ParseError:
-                    rels_root = None
-                if rels_root is not None:
-                    for rel in rels_root.findall(f"{{{_REL_NS}}}Relationship"):
-                        rels[rel.get("Id")] = rel.get("Target")
-            target = rels.get(rid)
-            if not target:
-                continue
-            image = members.get(_normalize_rel_path(part_dir, target))
-            if image is None:
-                continue
-            count += 1
-            total += len(image)
-            if count > MAX_IMAGES:
-                raise PackageLimitError(f"more than {MAX_IMAGES} image references")
-            if total > MAX_TOTAL_BYTES:
-                raise PackageLimitError(
-                    f"referenced images add up to more than {MAX_TOTAL_BYTES} bytes"
-                )
-
-
 def _normalize_rel_path(base_dir: str, target: str) -> str:
     """Resolve a (possibly relative, e.g. '../media/image1.png') relationship
     target against the directory containing the part that referenced it."""
@@ -263,23 +179,26 @@ def _normalize_rel_path(base_dir: str, target: str) -> str:
     return posixpath.normpath(posixpath.join(base_dir, target))
 
 
-def _sheet_name_to_media(xlsx):
+def _sheet_name_to_media(xlsx_path: Path):
     """Return {sheet_name: [media_zip_path, ...]} in per-sheet document
     order, by walking workbook.xml -> worksheet -> drawing -> media
-    relationships. xlsx is a path or the members returned by _load_package.
-    Returns {} if anything is missing/malformed (falls back gracefully --
-    images just won't be extracted for that sheet); raises PackageLimitError
-    if the package exceeds the MAX_* limits."""
+    relationships. Returns {} if anything is missing/malformed (falls back
+    gracefully -- images just won't be extracted for that sheet). Raises
+    ConversionBudgetError if the walk exceeds the conversion limits."""
     try:
-        members = xlsx if isinstance(xlsx, dict) else _load_package(Path(xlsx))
+        with zipfile.ZipFile(xlsx_path) as z:
+            return _walk_sheet_media(_BudgetedZip(z))
     except (zipfile.BadZipFile, OSError):
         return {}
+
+
+def _walk_sheet_media(package: _BudgetedZip):
+    names = package.names
     try:
-        names = set(members)
         if "xl/workbook.xml" not in names or "xl/_rels/workbook.xml.rels" not in names:
             return {}
-        workbook_xml = members["xl/workbook.xml"]
-        workbook_rels_xml = members["xl/_rels/workbook.xml.rels"]
+        workbook_xml = package.read("xl/workbook.xml")
+        workbook_rels_xml = package.read("xl/_rels/workbook.xml.rels")
 
         sheet_rid = {}
         for sheet_el in ET.fromstring(workbook_xml).iter(f"{{{_MAIN_NS}}}sheet"):
@@ -293,6 +212,7 @@ def _sheet_name_to_media(xlsx):
             rid_target[rel.get("Id")] = rel.get("Target")
 
         result = {}
+        image_total = 0
         for sheet_name, rid in sheet_rid.items():
             target = rid_target.get(rid)
             if not target:
@@ -308,14 +228,14 @@ def _sheet_name_to_media(xlsx):
                 continue
 
             drawing_rid = None
-            for d in ET.fromstring(members[sheet_path]).iter(f"{{{_MAIN_NS}}}drawing"):
+            for d in ET.fromstring(package.read(sheet_path)).iter(f"{{{_MAIN_NS}}}drawing"):
                 drawing_rid = d.get(f"{{{_R_NS}}}id")
                 break
             if not drawing_rid:
                 continue
 
             drawing_target = None
-            for rel in ET.fromstring(members[sheet_rels_path]).findall(f"{{{_REL_NS}}}Relationship"):
+            for rel in ET.fromstring(package.read(sheet_rels_path)).findall(f"{{{_REL_NS}}}Relationship"):
                 if rel.get("Id") == drawing_rid:
                     drawing_target = rel.get("Target")
                     break
@@ -330,11 +250,11 @@ def _sheet_name_to_media(xlsx):
                 continue
 
             drawing_rel_map = {}
-            for rel in ET.fromstring(members[drawing_rels_path]).findall(f"{{{_REL_NS}}}Relationship"):
+            for rel in ET.fromstring(package.read(drawing_rels_path)).findall(f"{{{_REL_NS}}}Relationship"):
                 drawing_rel_map[rel.get("Id")] = rel.get("Target")
 
             media_paths = []
-            for blip in ET.fromstring(members[drawing_path]).iter(f"{{{_A_NS}}}blip"):
+            for blip in ET.fromstring(package.read(drawing_path)).iter(f"{{{_A_NS}}}blip"):
                 embed_rid = blip.get(f"{{{_R_NS}}}embed")
                 if not embed_rid:
                     continue
@@ -343,12 +263,21 @@ def _sheet_name_to_media(xlsx):
                     continue
                 media_path = _normalize_rel_path(drawing_dir, rel_target)
                 if media_path in names:
+                    if len(media_paths) >= MAX_IMAGES_PER_SHEET:
+                        raise ConversionBudgetError(
+                            f"sheet {sheet_name!r} has more than {MAX_IMAGES_PER_SHEET} images"
+                        )
+                    if image_total >= MAX_IMAGES_PER_WORKBOOK:
+                        raise ConversionBudgetError(
+                            f"workbook has more than {MAX_IMAGES_PER_WORKBOOK} images"
+                        )
                     media_paths.append(media_path)
+                    image_total += 1
 
             if media_paths:
                 result[sheet_name] = media_paths
         return result
-    except (KeyError, ET.ParseError):
+    except (zipfile.BadZipFile, KeyError, OSError, ET.ParseError):
         return {}
 
 
@@ -357,43 +286,33 @@ def _sanitize_filename_part(name: str) -> str:
     return safe or "sheet"
 
 
-def _plan_images(members, label: str):
-    """Return {sheet_name: [(out_name, data), ...]} for the images to write,
-    raising PackageLimitError before anything is written if there are more
-    than MAX_IMAGES or they add up to more than MAX_TOTAL_BYTES."""
-    planned = {}
-    count = 0
-    total = 0
-    for sheet_idx, (sheet_name, media_paths) in enumerate(_sheet_name_to_media(members).items(), start=1):
+def _collect_images(package: _BudgetedZip, source: Path):
+    """Read every embedded image within the conversion budget, before any
+    output is touched. Returns {sheet_name: [(filename, bytes), ...]}."""
+    collected = {}
+    for sheet_idx, (sheet_name, media_paths) in enumerate(_walk_sheet_media(package).items(), start=1):
         safe_name = f"sheet{sheet_idx:03d}_{_sanitize_filename_part(sheet_name)}"
         files = []
         for idx, media_path in enumerate(media_paths, start=1):
-            data = members.get(media_path)
-            if data is None:
-                print(f"WARNING: {media_path} not found in {label}", file=sys.stderr)
+            if media_path not in package.names:
+                print(f"WARNING: {media_path} not found in {source}", file=sys.stderr)
                 continue
             ext = Path(media_path).suffix.lstrip(".").lower() or "bin"
             if ext == "jpg":
                 ext = "jpeg"
-            files.append((f"{safe_name}_img{idx:03d}.{ext}", data))
-            count += 1
-            total += len(data)
-            if count > MAX_IMAGES:
-                raise PackageLimitError(f"more than {MAX_IMAGES} images to extract")
-            if total > MAX_TOTAL_BYTES:
-                raise PackageLimitError(f"images add up to more than {MAX_TOTAL_BYTES} bytes")
+            files.append((f"{safe_name}_img{idx:03d}.{ext}", package.read(media_path)))
         if files:
-            planned[sheet_name] = files
-    return planned
+            collected[sheet_name] = files
+    return collected
 
 
-def _write_images(planned, img_dir: Path):
+def _write_images(collected, img_dir: Path):
     written = {}
-    for sheet_name, files in planned.items():
+    for sheet_name, files in collected.items():
+        img_dir.mkdir(parents=True, exist_ok=True)
         for out_name, data in files:
-            img_dir.mkdir(parents=True, exist_ok=True)
             (img_dir / out_name).write_bytes(data)
-        written[sheet_name] = [out_name for out_name, _data in files]
+        written[sheet_name] = [out_name for out_name, _ in files]
     return written
 
 
@@ -401,13 +320,15 @@ def extract_images(xlsx_path: Path, img_dir: Path):
     """Extract embedded images from xlsx_path, grouped by sheet name.
     Returns {sheet_name: [filename, ...]} in per-sheet order. Files are
     named '<sanitized_sheet_name>_img{N:03d}.<ext>'. Raises
-    PackageLimitError, without creating img_dir, if the package or its
-    images exceed the MAX_* limits."""
+    ConversionBudgetError, without writing anything, if the workbook
+    exceeds the conversion limits."""
     try:
-        members = _load_package(Path(xlsx_path))
+        archive = zipfile.ZipFile(xlsx_path)
     except (zipfile.BadZipFile, OSError):
         return {}
-    return _write_images(_plan_images(members, str(xlsx_path)), img_dir)
+    with archive:
+        collected = _collect_images(_BudgetedZip(archive), xlsx_path)
+    return _write_images(collected, img_dir)
 
 
 def insert_sheet_images(markdown_text: str, sheet_images) -> str:
@@ -439,25 +360,38 @@ def insert_sheet_images(markdown_text: str, sheet_images) -> str:
     return "".join(pieces).rstrip() + "\n"
 
 
+def _table_package(package: _BudgetedZip) -> bytes:
+    """Copy the XML parts into a new in-memory package for MarkItDown, so
+    its table conversion only decompresses bytes this conversion already
+    charged to the budget. Media and other binary parts are left out; the
+    table conversion does not read them."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as out:
+        for name in dict.fromkeys(info.filename for info in package.archive.infolist()):
+            if name.lower().endswith((".xml", ".rels")):
+                out.writestr(name, package.read_once(name))
+    return buf.getvalue()
+
+
 def convert_one(md, source: Path, dest_dir: Path) -> bool:
     """Convert a single .xlsx file to a '<name>/' folder containing the
     Markdown file and an 'img/' folder of extracted images. Returns True on
-    success."""
+    success. Raises ConversionBudgetError, leaving dest_dir untouched, if
+    the workbook exceeds the conversion limits."""
+    from markitdown import StreamInfo
+
     try:
-        members = _load_package(source)
-        _check_image_budget(members)
-        planned_images = _plan_images(members, str(source))
-    except PackageLimitError as exc:
-        print(f"FAILED  {source} -> refused: {exc}", file=sys.stderr)
-        return False
+        with open(source, "rb") as fh, zipfile.ZipFile(fh) as archive:
+            package = _BudgetedZip(archive)
+            collected = _collect_images(package, source)
+            table_bytes = _table_package(package)
     except (zipfile.BadZipFile, OSError) as exc:
         print(f"FAILED  {source} -> {exc}", file=sys.stderr)
         return False
 
     try:
-        from markitdown import StreamInfo
         result = md.convert_stream(
-            _package_stream(members),
+            io.BytesIO(table_bytes),
             stream_info=StreamInfo(extension=".xlsx", filename=source.name),
         )
     except Exception as exc:  # noqa: BLE001 - surface any conversion error
@@ -470,7 +404,7 @@ def convert_one(md, source: Path, dest_dir: Path) -> bool:
             if img_dir.exists():
               shutil.rmtree(img_dir)
         dest_dir.mkdir(parents=True, exist_ok=True)
-        sheet_images = _write_images(planned_images, img_dir)
+        sheet_images = _write_images(collected, img_dir)
         text = insert_sheet_images(result.text_content, sheet_images)
         md_path = dest_dir / f"{source.stem}.md"
         md_path.write_text(text, encoding="utf-8")
@@ -482,6 +416,14 @@ def convert_one(md, source: Path, dest_dir: Path) -> bool:
     img_note = f", {img_count} image(s)" if img_count else ""
     print(f"OK      {source} -> {md_path}{img_note}")
     return True
+
+
+def _convert_reporting(md, source: Path, dest_dir: Path) -> bool:
+    try:
+        return convert_one(md, source, dest_dir)
+    except ConversionBudgetError as exc:
+        print(f"FAILED  {source} -> {exc}", file=sys.stderr)
+        return False
 
 
 def find_xlsx_files(root: Path, recursive: bool):
@@ -537,7 +479,7 @@ def main() -> int:
 
     if source.is_file():
         dest_dir = Path(args.output) if args.output else source.parent / source.stem
-        return EXIT_OK if convert_one(md, source, dest_dir) else EXIT_CONVERSION_FAILED
+        return EXIT_OK if _convert_reporting(md, source, dest_dir) else EXIT_CONVERSION_FAILED
 
     # Directory / batch mode
     xlsx_files, skipped = find_xlsx_files(source, args.recursive)
@@ -555,7 +497,7 @@ def main() -> int:
             dest_dir = out_dir / rel.parent / xlsx_path.stem
         else:
             dest_dir = xlsx_path.parent / xlsx_path.stem
-        if convert_one(md, xlsx_path, dest_dir):
+        if _convert_reporting(md, xlsx_path, dest_dir):
             success_count += 1
 
     total = len(xlsx_files)
