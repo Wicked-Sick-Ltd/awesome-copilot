@@ -12,6 +12,13 @@ const servers = new Map();
 const CANVAS_ID = "release-notes-showcase";
 const CANVAS_TITLE = "Release Notes Showcase";
 
+// The canvas posts a few dozen bytes of JSON. The per-request cap keeps one
+// request from growing without bound; the shared budget keeps many parallel
+// requests from adding up to the same thing.
+const MAX_JSON_BODY_BYTES = 64 * 1024;
+const MAX_BUFFERED_BODY_BYTES = 1024 * 1024;
+let bufferedBodyBytes = 0;
+
 const releaseNotesInputSchema = {
     type: "object",
     additionalProperties: false,
@@ -1104,7 +1111,19 @@ ${state.callToAction.label}: ${state.callToAction.url}`;
 async function startServer(initialState) {
     let state = initialState;
 
-    const handleRequest = async (req, res) => {
+    const server = createServer(async (req, res) => {
+        try {
+            await handleRequest(req, res);
+        } catch {
+            if (!res.headersSent) {
+                respondJson(res, { error: "Bad request" }, 400);
+            } else {
+                res.destroy();
+            }
+        }
+    });
+
+    async function handleRequest(req, res) {
         const requestUrl = new URL(req.url ?? "/", "http://127.0.0.1");
 
         if (req.method === "GET" && requestUrl.pathname === "/") {
@@ -1113,7 +1132,10 @@ async function startServer(initialState) {
         }
 
         if (req.method === "POST" && requestUrl.pathname === "/actions/export-email") {
-            const body = await readJsonBody(req);
+            const body = await readJsonBodyOrRespond(req, res);
+            if (body === undefined) {
+                return;
+            }
             respondJson(res, buildExportPayload(state, body));
             return;
         }
@@ -1129,7 +1151,10 @@ async function startServer(initialState) {
         }
 
         if (req.method === "POST" && requestUrl.pathname === "/actions/load-release") {
-            const body = await readJsonBody(req);
+            const body = await readJsonBodyOrRespond(req, res);
+            if (body === undefined) {
+                return;
+            }
             const mode = pickString(body?.mode, "unreleased");
             const selectedTag = pickString(body?.tag, "");
             if (mode !== "unreleased" && mode !== "tag") {
@@ -1146,24 +1171,7 @@ async function startServer(initialState) {
         }
 
         respondJson(res, { error: "Not found" }, 404);
-    };
-
-    // Rejections from an async request listener are unhandled and terminate
-    // the process, so failures are answered here instead.
-    const server = createServer((req, res) => {
-        handleRequest(req, res).catch((error) => {
-            if (res.headersSent) {
-                res.destroy();
-                return;
-            }
-            if (error instanceof InvalidJsonBodyError) {
-                respondJson(res, { error: error.message }, 400);
-                return;
-            }
-            console.error("Release notes showcase request failed:", error);
-            respondJson(res, { error: "Internal error" }, 500);
-        });
-    });
+    }
 
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 
@@ -2242,17 +2250,66 @@ function renderHtml(state) {
 </html>`;
 }
 
-class InvalidJsonBodyError extends Error {}
+class RequestBodyError extends Error {
+    constructor(statusCode, message) {
+        super(message);
+        this.statusCode = statusCode;
+    }
+}
 
-function readJsonBody(req) {
+function readJsonBody(req, limit = MAX_JSON_BODY_BYTES) {
     return new Promise((resolve, reject) => {
-        let body = "";
+        const declaredLength = Number(req.headers["content-length"]);
+        if (Number.isFinite(declaredLength) && declaredLength > limit) {
+            req.pause();
+            reject(new RequestBodyError(413, "Request body too large."));
+            return;
+        }
 
-        req.setEncoding("utf8");
-        req.on("data", (chunk) => {
-            body += chunk;
-        });
+        let chunks = [];
+        let size = 0;
+        let reserved = 0;
+        let settled = false;
+
+        const release = () => {
+            bufferedBodyBytes -= reserved;
+            reserved = 0;
+            chunks = [];
+        };
+        const fail = (error) => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            req.off("data", onData);
+            req.pause();
+            release();
+            reject(error);
+        };
+        const onData = (chunk) => {
+            size += chunk.length;
+            if (size > limit) {
+                fail(new RequestBodyError(413, "Request body too large."));
+                return;
+            }
+            if (bufferedBodyBytes + chunk.length > MAX_BUFFERED_BODY_BYTES) {
+                fail(new RequestBodyError(503, "Server is busy."));
+                return;
+            }
+            bufferedBodyBytes += chunk.length;
+            reserved += chunk.length;
+            chunks.push(chunk);
+        };
+
+        req.on("data", onData);
         req.on("end", () => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            const body = Buffer.concat(chunks).toString("utf8");
+            release();
+
             if (!body.trim()) {
                 resolve({});
                 return;
@@ -2261,11 +2318,39 @@ function readJsonBody(req) {
             try {
                 resolve(JSON.parse(body));
             } catch {
-                reject(new InvalidJsonBodyError("Request body must be valid JSON."));
+                reject(new RequestBodyError(400, "Invalid JSON body."));
             }
         });
-        req.on("error", reject);
+        req.on("error", fail);
+        req.on("close", () => fail(new RequestBodyError(400, "Request aborted.")));
     });
+}
+
+async function readJsonBodyOrRespond(req, res) {
+    try {
+        return await readJsonBody(req);
+    } catch (error) {
+        const statusCode = error instanceof RequestBodyError ? error.statusCode : 400;
+        const message = error instanceof RequestBodyError ? error.message : "Invalid request body.";
+        if (res.headersSent || res.destroyed) {
+            req.destroy();
+            return undefined;
+        }
+        // The rest of an oversized body is never read, so the connection cannot
+        // be reused; close it once the error response has been flushed.
+        const closeConnection = !req.complete;
+        res.statusCode = statusCode;
+        res.setHeader("Content-Type", "application/json; charset=utf-8");
+        if (closeConnection) {
+            res.setHeader("Connection", "close");
+        }
+        res.end(JSON.stringify({ error: message }), () => {
+            if (closeConnection) {
+                req.destroy();
+            }
+        });
+        return undefined;
+    }
 }
 
 function respondHtml(res, html) {

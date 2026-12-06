@@ -476,24 +476,16 @@ function broadcast(event, data) {
 
 // ─── HTTP helpers ───
 
-// Exceptions thrown from request stream listeners are not caught by the HTTP
-// server and terminate the process, so parse failures must become rejections.
 function readJson(req) {
   return new Promise((resolve, reject) => {
     let body = "";
     req.on("data", (c) => (body += c));
     req.on("end", () => {
-      let value = null;
       try {
-        value = body ? JSON.parse(body) : {};
-      } catch {
-        // Rejected below.
+        resolve(body ? JSON.parse(body) : {});
+      } catch (err) {
+        reject(err);
       }
-      if (value === null || typeof value !== "object" || Array.isArray(value)) {
-        reject(new CanvasError("invalid_json", "Request body must be a JSON object."));
-        return;
-      }
-      resolve(value);
     });
     req.on("error", reject);
   });
@@ -504,29 +496,29 @@ function json(res, code, data) {
   res.end(JSON.stringify(data));
 }
 
-function sendRequestError(res, error) {
-  if (res.headersSent) {
-    res.destroy();
-    return;
-  }
-  if (error instanceof CanvasError) {
-    json(res, 400, { error: error.message });
-    return;
-  }
-  console.error("[accessibility-kanban] Request failed", error);
-  json(res, 500, { error: "Internal error" });
-}
-
 // ─── HTTP server ───
 
-// Rejections from an async request listener are unhandled and terminate the
-// process, so every request goes through sendRequestError on failure.
-const server = http.createServer((req, res) => {
-  handleRequest(req, res).catch((error) => sendRequestError(res, error));
+const server = http.createServer(async (req, res) => {
+  try {
+    await handleRequest(req, res);
+  } catch {
+    if (!res.headersSent) {
+      res.writeHead(400);
+      res.end("Bad request");
+    } else {
+      res.destroy();
+    }
+  }
 });
 
 async function handleRequest(req, res) {
-  const url = new URL(req.url, `http://${req.headers.host}`);
+  const expectedHost = `127.0.0.1:${getPort()}`;
+  if (String(req.headers.host || "").toLowerCase() !== expectedHost) {
+    res.writeHead(403);
+    res.end("Forbidden");
+    return;
+  }
+  const url = new URL(req.url, `http://${expectedHost}`);
 
   if (url.pathname === "/events") {
     res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
@@ -549,7 +541,7 @@ async function handleRequest(req, res) {
       const repo = currentState().repo;
       session.send({
         prompt: `The Repository Issues Kanban just moved issue #${issue.number} ("${issue.title}") in ${repo} into the Plan column. Start planning the implementation for this issue in a background agent. Read the GitHub issue details, analyze the repository, and produce a concrete implementation plan. Use the kanban_update_status tool to post progress and then move the issue to "ready" with kanban_move_issue when planning is complete.`,
-      }).catch((error) => console.error("[accessibility-kanban] Failed to send prompt", error));
+      });
     }
 
     json(res, 200, { issue, state: currentState() });
