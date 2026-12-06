@@ -86,7 +86,7 @@ export async function createInstanceServer(options) {
                 res.destroy();
                 return;
             }
-            sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) });
+            sendJson(res, 400, { error: "Workflow request could not be completed." });
         }
     });
 

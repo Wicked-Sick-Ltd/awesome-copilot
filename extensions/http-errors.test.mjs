@@ -1,0 +1,130 @@
+import assert from "node:assert/strict";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { registerHooks } from "node:module";
+import { promises as fs } from "node:fs";
+import test from "node:test";
+import { createInstanceServer } from "./modernization-workflow/lib/server.mjs";
+import { startCanvasServer } from "./windows-app-storage-inspector-cleanup/src/api/server.mjs";
+
+test("workflow responses do not expose parser exception details", async () => {
+  const workspace = await mkdtemp(join(tmpdir(), "ab14-workflow-"));
+  await mkdir(join(workspace, ".github", "modernize"), { recursive: true });
+  await writeFile(join(workspace, ".github", "modernize", "canvas-default.json"), "internal-parser-marker");
+  const rec = await createInstanceServer({ workspace, stateId: "default", initialConfig: {} });
+  try {
+    const response = await fetch(rec.url);
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: "Workflow request could not be completed." });
+  } finally {
+    await new Promise((resolve) => rec.server.close(resolve));
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+test("storage responses keep error codes without exposing exception messages", async () => {
+  const platform = Object.getOwnPropertyDescriptor(process, "platform");
+  Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+  let server;
+  try {
+    server = await startCanvasServer({
+      subscribe: () => () => {},
+      getState: () => { throw Object.assign(new Error("internal-storage-marker"), { code: "EACCES" }); },
+    });
+    const url = new URL(server.url);
+    url.pathname = "/api/state";
+    const response = await fetch(url);
+    assert.deepEqual(await response.json(), { code: "EACCES", message: "Storage request could not be completed." });
+  } finally {
+    if (server) await server.close();
+    Object.defineProperty(process, "platform", platform);
+  }
+});
+
+test("artifact responses mask filesystem exceptions and preserve explicit client errors", async () => {
+  const root = await mkdtemp(join(tmpdir(), "ab14-artifact-"));
+  const previous = process.env.COPILOT_HOME;
+  process.env.COPILOT_HOME = root;
+  const { startInstance, stopInstance } = await import("./pr-artifact-explorer/server.mjs");
+  const entry = await startInstance("error-response-test", null);
+  try {
+    const url = new URL("/assets/octicons/missing-artifact.svg", entry.url);
+    const response = await fetch(url);
+    assert.equal(response.status, 500);
+    assert.deepEqual(await response.json(), { error: "Artifact request could not be completed.", status: 500 });
+    const missing = await fetch(new URL("/not-a-route", entry.url));
+    assert.equal(missing.status, 404);
+    assert.equal((await missing.json()).error, "Route not found.");
+    const hooks = registerHooks({
+      resolve(specifier, context, next) {
+        if (specifier === "./cache.mjs" && context.parentURL?.endsWith("preview.mjs?error-response-test")) {
+          return { shortCircuit: true, url: "data:text/javascript," + encodeURIComponent(`
+            let calls = 0;
+            export async function getCachedEntry() {
+              if (calls++) throw new Error("internal-preview-marker");
+              return { entry: { name: "index.html", supported: true } };
+            }
+          `) };
+        }
+        return next(specifier, context);
+      },
+    });
+    const preview = await import("./pr-artifact-explorer/preview.mjs?error-response-test");
+    hooks.deregister();
+    try {
+      const previewUrl = await preview.startStaticPreview("1", "index.html", { theme: "dark", parentOrigin: entry.origin });
+      const result = await fetch(previewUrl);
+      assert.equal(result.status, 404);
+      assert.equal(await result.text(), "Preview file could not be loaded.");
+    } finally {
+      await preview.stopAllStaticPreviews();
+    }
+  } finally {
+    await stopInstance("error-response-test");
+    if (previous === undefined) delete process.env.COPILOT_HOME;
+    else process.env.COPILOT_HOME = previous;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("APNG responses hide unexpected filesystem errors", async () => {
+  const key = Symbol.for("ab14-test-canvas");
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      if (specifier === "@github/copilot-sdk/extension") {
+        return { shortCircuit: true, url: "data:text/javascript," + encodeURIComponent(`
+          export const createCanvas = value => value;
+          export const joinSession = async value => {
+            globalThis[Symbol.for("ab14-test-canvas")] = value.canvases[0];
+            return { log() {} };
+          };
+          export class CanvasError extends Error {
+            constructor(code, message) { super(message); this.code = code; }
+          }
+        `) };
+      }
+      return next(specifier, context);
+    },
+  });
+  try {
+    await import("./apng-studio/extension.mjs");
+  } finally {
+    hooks.deregister();
+  }
+  const canvas = globalThis[key];
+  delete globalThis[key];
+  const context = { instanceId: "ab14-errors", input: { projectId: "ab14-errors" } };
+  const opened = await canvas.open(context);
+  const readFile = fs.readFile;
+  try {
+    fs.readFile = async () => { throw new Error("internal-apng-marker"); };
+    const response = await fetch(opened.url);
+    assert.equal(response.status, 500);
+    assert.equal(await response.text(), "APNG request could not be completed.");
+  } finally {
+    fs.readFile = readFile;
+    await canvas.onClose(context);
+    await rm(new URL("./apng-studio/artifacts/ab14-errors", import.meta.url), { recursive: true, force: true });
+  }
+});

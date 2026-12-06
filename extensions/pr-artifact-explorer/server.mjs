@@ -894,7 +894,7 @@ async function handleRequest(req, res, entry) {
           ? error.status
           : 500;
     sendJson(res, status, {
-      error: error instanceof Error ? error.message : String(error),
+      error: error instanceof HttpError ? error.message : "Artifact request could not be completed.",
       status,
     });
   }

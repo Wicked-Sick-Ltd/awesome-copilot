@@ -19,7 +19,7 @@ function sendJson(response, statusCode, value) {
 function sendError(response, error) {
     sendJson(response, error.statusCode ?? 400, {
         code: error.code ?? "storage_inspector_error",
-        message: error.message ?? String(error),
+        message: "Storage request could not be completed.",
     });
 }
 
