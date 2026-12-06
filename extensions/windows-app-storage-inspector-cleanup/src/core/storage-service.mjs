@@ -1,3 +1,4 @@
+import { clientErrorMessage } from "./client-errors.mjs";
 import { EventEmitter } from "node:events";
 import { CategorizerStore } from "./categorizers.mjs";
 import {
@@ -301,7 +302,7 @@ export class StorageService {
                     status: cancelled ? "cancelled" : "failed",
                     progress: undefined,
                     completedAt: new Date().toISOString(),
-                    error: cancelled ? undefined : { code: error.code, message: error.message },
+                    error: cancelled ? undefined : { code: error.code, message: clientErrorMessage(error) },
                 };
                 this.#emit();
             })
@@ -401,7 +402,7 @@ export class StorageService {
                 completed: 0,
                 total: itemIds.length,
                 currentPath: undefined,
-                error: { code: error.code, message: error.message },
+                error: { code: error.code, message: clientErrorMessage(error) },
             };
             this.#emit();
             throw error;
@@ -492,7 +493,7 @@ export class StorageService {
                 ...this.cleanup,
                 status: "failed",
                 currentPath: undefined,
-                error: { code: error.code, message: error.message },
+                error: { code: error.code, message: clientErrorMessage(error) },
             };
             this.#emit();
             throw error;
@@ -508,7 +509,7 @@ export class StorageService {
             this.#emit();
             return { ...result, rescanStarted: true };
         } catch (error) {
-            const rescanError = { code: error.code, message: error.message };
+            const rescanError = { code: error.code, message: clientErrorMessage(error) };
             this.cleanup = { ...this.cleanup, rescanStarted: false, rescanError };
             this.#emit();
             return {

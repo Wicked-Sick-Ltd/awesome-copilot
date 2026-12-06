@@ -181,6 +181,98 @@ test("artifact responses mask filesystem exceptions and preserve explicit client
   }
 });
 
+test("artifact cache errors keep recovery guidance and hide internal details in events and summaries", async () => {
+  const root = await mkdtemp(join(tmpdir(), "ab14-cache-"));
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      if (specifier === "./constants.mjs" && context.parentURL?.endsWith("cache.mjs?cache-errors")) {
+        return { shortCircuit: true, url: "data:text/javascript," + encodeURIComponent(`
+          export const CACHE_ROOT = ${JSON.stringify(root)};
+          export const ARTIFACT_DOWNLOAD_IDLE_TIMEOUT_MS = 60_000;
+          export const MAX_ARCHIVE_BYTES = 1024, MAX_INLINE_PREVIEW_BYTES = 1024, MIN_CACHE_FREE_BYTES = 0;
+        `) };
+      }
+      return next(specifier, context);
+    },
+  });
+  let cache;
+  try { cache = await import("./pr-artifact-explorer/cache.mjs?cache-errors"); }
+  finally { hooks.deregister(); }
+  try {
+    await writeFile(join(root, "1.json"), "internal-parser-marker");
+    const events = [];
+    await assert.rejects(cache.inspectArtifact(null, "example/example", "1", {
+      onProgress: event => events.push(event),
+    }));
+    const summary = await cache.getCacheSummary();
+    for (const value of [events, summary.errors]) {
+      const output = JSON.stringify(value);
+      assert.match(output, /Remove this artifact from the cache/);
+      assert.doesNotMatch(output, /internal-parser-marker|ab14-cache-/);
+    }
+    const unexpected = new Error("internal-filesystem-marker");
+    assert.equal(cache.artifactErrorMessage(unexpected), "Artifact request could not be completed.");
+    await assert.rejects(cache.getCachedEntry("2", "index.html"), error => {
+      assert.equal(cache.artifactErrorMessage(error), "Artifact is not cached. Inspect it first.");
+      return true;
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("storage state and cleanup results hide internal failures", async () => {
+  const root = await mkdtemp(join(tmpdir(), "ab14-storage-"));
+  const platform = Object.getOwnPropertyDescriptor(process, "platform");
+  const profile = process.env.USERPROFILE;
+  process.env.USERPROFILE = root;
+  Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+  try {
+    const { StorageService } = await import("./windows-app-storage-inspector-cleanup/src/core/storage-service.mjs");
+    const { executeCleanupPreview } = await import("./windows-app-storage-inspector-cleanup/src/core/cleanup.mjs");
+    const fail = async () => { throw new Error("internal-storage-marker"); };
+    const service = new StorageService({
+      categorizerStore: { all: async () => [], list: async () => ({ builtIn: [], custom: [] }) },
+      discoverAnalyzerManagedPaths: async () => [],
+      scanStorage: fail,
+      createCleanupPreview: fail,
+    });
+    const events = [];
+    service.subscribe(state => events.push(state));
+    await service.startScan({ scopes: ["profile"] });
+    await service.waitForScan();
+    assert.equal(service.getState().scan.error.message, "Storage request could not be completed.");
+    service.result = { candidates: [], roots: [{ path: root }], analyzerManagedPaths: [] };
+    await service.setCleanupSafety({ directCleanupEnabled: true, acknowledged: true });
+    await assert.rejects(service.previewCleanup({ source: "scan", itemIds: ["1"] }));
+    assert.equal(service.getState().cleanup.error.message, "Storage request could not be completed.");
+    assert.doesNotMatch(JSON.stringify(events), /internal-storage-marker/);
+    const outcome = await executeCleanupPreview({
+      preview: {
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        approvedRoots: [{ path: root }], analyzerProtectedPaths: [],
+        entries: [1, 2, 3].map(id => ({ id, path: join(root, String(id)), bytes: 1 })),
+      },
+      confirmed: true, knownFolderPaths: [],
+      revalidateEntry: async entry => { if (entry.id === 1) return fail(); return entry; },
+      recycleBin: async paths => ({
+        results: [{ path: paths[0], success: false, error: "internal-process-marker" }],
+        interruption: { code: "cleanup_timeout", message: "internal-timeout-marker" },
+      }),
+    });
+    assert.equal(outcome.failed.length, 2);
+    assert.equal(outcome.unknown.length, 1);
+    assert.match(outcome.failed[1].error, /Check permissions/);
+    assert.match(outcome.unknown[0].error, /Check the selected items before retrying/);
+    assert.doesNotMatch(JSON.stringify(outcome), /internal-.*-marker/);
+  } finally {
+    Object.defineProperty(process, "platform", platform);
+    if (profile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = profile;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("APNG responses hide unexpected filesystem errors", async () => {
   const key = Symbol.for("ab14-test-canvas");
   const hooks = registerHooks({
