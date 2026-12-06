@@ -6,7 +6,8 @@ Run from the project root directory.
 Usage: python3 scan.py [OPTIONS]
 
 Options:
-  --output FILE   Write output to FILE instead of stdout
+  --output FILE   Write output to FILE instead of stdout. FILE must be inside
+                  the project root; no component of it may be a symbolic link.
   --help          Show this message and exit
 
 Exit codes:
@@ -15,6 +16,7 @@ Exit codes:
 """
 
 import os
+import stat
 import sys
 import argparse
 import subprocess
@@ -194,9 +196,201 @@ def parse_args():
     parser.add_argument(
         "--output",
         type=str,
-        help="Write output to FILE instead of stdout"
+        help="Write output to FILE instead of stdout. FILE must be inside the project root "
+             "and no component of it may be a symbolic link."
     )
     return parser.parse_args()
+
+
+class OutputPathError(Exception):
+    """The requested output path is unsafe to write."""
+
+
+def output_parts_in_project(output: str, root: str) -> List[str]:
+    """Return the components of output relative to root, refusing paths that leave root."""
+    try:
+        rel = os.path.relpath(os.path.abspath(output), root)
+    except ValueError as e:
+        raise OutputPathError(f"{output} is not inside the project root") from e
+    parts = Path(rel).parts
+    if not parts or rel == os.curdir or parts[0] == os.pardir:
+        raise OutputPathError(f"{output} is not inside the project root")
+    return list(parts)
+
+
+def _refuse_unless_single_regular_file(fd: int, display: str) -> None:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        os.close(fd)
+        raise OutputPathError(f"{display} is not a regular file with a single link")
+
+
+def _open_output_nofollow(root: str, parts: List[str]):
+    """Walk from root with openat(O_NOFOLLOW) so no symlink in the path is ever followed."""
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | cloexec
+    dir_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | cloexec)
+    try:
+        for index, name in enumerate(parts[:-1]):
+            display = os.path.join(*parts[:index + 1])
+            try:
+                try:
+                    next_fd = os.open(name, dir_flags, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    try:
+                        os.mkdir(name, 0o777, dir_fd=dir_fd)
+                    except FileExistsError:
+                        # A concurrent creator won the race. The open below
+                        # still rejects a symbolic link or a non-directory.
+                        pass
+                    next_fd = os.open(name, dir_flags, dir_fd=dir_fd)
+            except OSError as e:
+                raise OutputPathError(f"{display} is a symbolic link or not a directory") from e
+            os.close(dir_fd)
+            dir_fd = next_fd
+
+        display = os.path.join(*parts)
+        try:
+            fd = os.open(
+                parts[-1],
+                os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | cloexec,
+                0o666,
+                dir_fd=dir_fd,
+            )
+        except OSError as e:
+            raise OutputPathError(f"{display} is a symbolic link or cannot be opened") from e
+    finally:
+        os.close(dir_fd)
+
+    _refuse_unless_single_regular_file(fd, display)
+    os.ftruncate(fd, 0)
+    return os.fdopen(fd, "w", encoding="utf-8")
+
+
+def _is_link_or_reparse_point(info: os.stat_result) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_reparse_tag", 0))
+
+
+def _same_file(left: os.stat_result, right: os.stat_result) -> bool:
+    return (left.st_dev, left.st_ino) == (right.st_dev, right.st_ino)
+
+
+def _refuse_link_or_non_regular(info: os.stat_result, target: str) -> None:
+    if _is_link_or_reparse_point(info) or not stat.S_ISREG(info.st_mode):
+        raise OutputPathError(f"{target} is a symbolic link or not a regular file")
+
+
+def _remove_file_created_through_link(fd: int, target: str) -> None:
+    """Close fd and remove the empty file an exclusive create made by following a link."""
+    try:
+        opened = os.fstat(fd)
+        resolved = os.path.realpath(target)
+        if os.path.normcase(os.path.abspath(resolved)) == os.path.normcase(os.path.abspath(target)):
+            return
+        info = os.lstat(resolved)
+        if (
+            stat.S_ISREG(info.st_mode)
+            and info.st_nlink == 1
+            and info.st_size == 0
+            and _same_file(info, opened)
+        ):
+            os.unlink(resolved)
+    except OSError:
+        # Removing the empty file is best-effort. The caller still refuses
+        # this path and does not write the report through the fd.
+        pass
+    finally:
+        os.close(fd)
+
+
+def _open_checked_regular_file(target: str) -> int:
+    """Open target for writing. A dangling link must not be followed, even by O_EXCL.
+
+    On Windows, creating with O_CREAT|O_EXCL follows a dangling reparse point and
+    succeeds on the target outside the project. lstat before that call, and do
+    not truncate unless the fd is the regular file at this path.
+    """
+    binary = getattr(os, "O_BINARY", 0)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        existing = os.lstat(target)
+    except FileNotFoundError:
+        existing = None
+    if existing is not None:
+        _refuse_link_or_non_regular(existing, target)
+
+    try:
+        if existing is None:
+            fd = os.open(
+                target,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | binary,
+                0o666,
+            )
+        else:
+            fd = os.open(target, os.O_WRONLY | nofollow | binary)
+    except FileExistsError:
+        existing = os.lstat(target)
+        _refuse_link_or_non_regular(existing, target)
+        fd = os.open(target, os.O_WRONLY | nofollow | binary)
+
+    try:
+        current = os.lstat(target)
+        opened = os.fstat(fd)
+    except OSError:
+        os.close(fd)
+        raise
+    followed = (
+        _is_link_or_reparse_point(current)
+        or not stat.S_ISREG(current.st_mode)
+        or not _same_file(current, opened)
+    )
+    swapped = existing is not None and not _same_file(existing, opened)
+    if followed or swapped:
+        if followed and existing is None:
+            _remove_file_created_through_link(fd, target)
+        else:
+            os.close(fd)
+        if swapped and not followed:
+            raise OutputPathError(f"{target} changed while it was being opened")
+        raise OutputPathError(f"{target} is a symbolic link or not a regular file")
+    return fd
+
+
+def _open_output_checked(root: str, parts: List[str]):
+    """Fallback for platforms where open() lacks dir_fd or O_NOFOLLOW (Windows)."""
+    current = root
+    for name in parts[:-1]:
+        current = os.path.join(current, name)
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            os.mkdir(current)
+            info = os.lstat(current)
+        if _is_link_or_reparse_point(info) or not stat.S_ISDIR(info.st_mode):
+            raise OutputPathError(f"{current} is a symbolic link or not a directory")
+
+    target = os.path.join(current, parts[-1])
+    fd = _open_checked_regular_file(target)
+    _refuse_unless_single_regular_file(fd, target)
+    os.ftruncate(fd, 0)
+    return os.fdopen(fd, "w", encoding="utf-8")
+
+
+_NOFOLLOW_SUPPORTED = (
+    hasattr(os, "O_NOFOLLOW")
+    and hasattr(os, "O_DIRECTORY")
+    and os.open in os.supports_dir_fd
+    and os.mkdir in os.supports_dir_fd
+)
+
+
+def open_output_in_project(output: str):
+    """Open output for writing only if it stays inside the project root without following links."""
+    root = os.getcwd()
+    parts = output_parts_in_project(output, root)
+    if _NOFOLLOW_SUPPORTED:
+        return _open_output_nofollow(root, parts)
+    return _open_output_checked(root, parts)
 
 
 def should_exclude(path: Path) -> bool:
@@ -559,9 +753,11 @@ def main():
 
     output_file = None
     if args.output:
-        output_dir = Path(args.output).parent
-        output_dir.mkdir(parents=True, exist_ok=True)
-        output_file = open(args.output, 'w', encoding='utf-8')
+        try:
+            output_file = open_output_in_project(args.output)
+        except (OutputPathError, OSError) as e:
+            print(f"Error: refusing to write output: {e}", file=sys.stderr)
+            return 1
         print(f"Writing output to: {args.output}", file=sys.stderr)
 
     try:
