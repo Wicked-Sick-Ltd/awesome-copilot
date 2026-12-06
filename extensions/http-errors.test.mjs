@@ -40,6 +40,9 @@ test("storage responses keep error codes without exposing exception messages", a
     assert.deepEqual(await response.json(), { code: "EACCES", message: "Storage request could not be completed." });
     for (const [expectedCode, guidance] of [
       ["categorizer_duplicate", /already has a custom categorizer/],
+      ["analyzer_command_cancelled", /was cancelled/],
+      ["analyzer_command_running", /Wait for the active analyzer command/],
+      ["analyzer_command_confirmation_required", /Explicit confirmation is required/],
       ["cleanup_preview_unknown", /create a new preview/],
       ["cleanup_safety_disabled", /Enable it in the Cleanup safety panel/],
       ["cleanup_path_unavailable", /Check permissions and create a new preview/],

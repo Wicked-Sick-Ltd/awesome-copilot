@@ -17,6 +17,12 @@ function sendJson(response, statusCode, value) {
 }
 
 const CLIENT_ERROR_MESSAGES = {
+    "analyzer_command_unknown": "Select an available analyzer command.",
+    "analyzer_command_cancellation_failed": "The analyzer command could not be cancelled. Check its status before trying again.",
+    "analyzer_command_cancellation_unavailable": "This analyzer command cannot be cancelled. Wait for it to finish.",
+    "analyzer_command_confirmation_required": "Explicit confirmation is required before running this cleanup command.",
+    "analyzer_command_running": "Wait for the active analyzer command to finish.",
+    "analyzer_command_cancelled": "Analyzer command was cancelled.",
     "categorizer_input_invalid": "Provide valid categorizer fields within the allowed length.",
     "categorizer_path_invalid": "Categorizer path must be absolute and refer to a regular file or folder, without symbolic links or junctions.",
     "categorizer_path_not_allowed": "Categorizer path must be inside a scanned storage root",
