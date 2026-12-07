@@ -133,6 +133,7 @@ checks:
       - "eng/yaml-parser.mjs"
       - "eng/webmcpify-skill.test.mjs"
       - "eng/aspire-skill-install.test.mjs"
+      - "eng/microsoft-learn-cross-spawn.test.mjs"
       - ".github/workflows/validate-skills.yml"
     required: true
     contribution_steps: ["^Validate skills$"]
