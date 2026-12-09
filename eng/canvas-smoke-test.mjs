@@ -1281,6 +1281,48 @@ function commandAvailable(command) {
   return probe.status === 0;
 }
 
+const COPILOT_SHIM_SCRIPT = /"%_prog%"\s+"%dp0%\\([^"]+)"/;
+
+// The npm Copilot CLI is a .cmd shim on Windows. cmd.exe would join the
+// marketplace path into one command line, so read the shim and run its
+// node script with a separate argument vector instead.
+export function copilotLaunch(args, hooks = {}) {
+  const platform = hooks.platform ?? process.platform;
+  if (platform !== "win32") return { file: "copilot", args, shell: false };
+
+  const located = hooks.locate ? hooks.locate() : locateWindowsCopilot();
+  if (!located) return null;
+  if (/\.exe$/i.test(located)) return { file: located, args, shell: false };
+
+  const script = windowsShimScript(located, hooks);
+  if (!script) return null;
+  const besideNode = path.win32.join(path.win32.dirname(located), "node.exe");
+  const exists = hooks.exists ?? fs.existsSync;
+  const file = exists(besideNode) ? besideNode : (hooks.execPath ?? process.execPath);
+  return { file, args: [script, ...args], shell: false };
+}
+
+function locateWindowsCopilot() {
+  const probe = spawnSync("where.exe", ["copilot"], { encoding: "utf8", shell: false });
+  if (probe.status !== 0) return null;
+  return probe.stdout.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? null;
+}
+
+function windowsShimScript(cmdPath, hooks) {
+  const readFile = hooks.readFile ?? ((file) => fs.readFileSync(file, "utf8"));
+  let text;
+  try {
+    text = readFile(cmdPath);
+  } catch {
+    return null;
+  }
+  const match = String(text).match(COPILOT_SHIM_SCRIPT);
+  if (!match) return null;
+  const script = path.win32.resolve(path.win32.dirname(cmdPath), match[1]);
+  const exists = hooks.exists ?? fs.existsSync;
+  return exists(script) ? script : null;
+}
+
 export function runCommand(command, args, options = {}) {
   const spawnOptions = {
     encoding: "utf8",
@@ -1292,10 +1334,11 @@ export function runCommand(command, args, options = {}) {
   if (command === process.execPath) {
     result = spawnSync(process.execPath, args, spawnOptions);
   } else if (command === "copilot") {
-    result = spawnSync("copilot", args, { // nosemgrep: spawn-shell-true, javascript.lang.security.audit.spawn-shell-true.spawn-shell-true - Windows needs a shell to launch the copilot .cmd shim; arguments stay an array
-      ...spawnOptions,
-      shell: process.platform === "win32", // nosemgrep: spawn-shell-true, javascript.lang.security.audit.spawn-shell-true.spawn-shell-true - Windows needs a shell to launch the copilot .cmd shim; arguments stay an array
-    });
+    const launch = copilotLaunch(args);
+    if (!launch || launch.shell) {
+      return { status: 1, output: "", error: "Copilot CLI could not be launched without a shell" };
+    }
+    result = spawnSync(launch.file, launch.args, spawnOptions);
   }
   if (!result) {
     return { status: 1, output: "", error: `Refusing unexpected command: ${command}` };

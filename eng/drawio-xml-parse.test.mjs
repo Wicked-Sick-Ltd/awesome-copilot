@@ -38,6 +38,16 @@ const xxeDiagram = `<?xml version="1.0"?>
 <mxfile>&xxe;</mxfile>
 `;
 
+test("draw.io skill installs defusedxml before invoking the scripts", () => {
+  const skill = fs.readFileSync(path.join(repoRoot, "skills/draw-io-diagram-generator/SKILL.md"), "utf8");
+  const installAt = skill.indexOf("pip install -r .github/skills/draw-io-diagram-generator/scripts/requirements.txt");
+  const validateAt = skill.indexOf("validate-drawio.py");
+  const addShapeAt = skill.indexOf("add-shape.py");
+  assert.ok(installAt !== -1);
+  assert.ok(installAt < validateAt);
+  assert.ok(installAt < addShapeAt);
+});
+
 test("validate-drawio accepts a local diagram and rejects an external entity", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "drawio-xml-"));
   const valid = path.join(dir, "ok.drawio");
