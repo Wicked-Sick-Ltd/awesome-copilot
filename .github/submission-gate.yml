@@ -106,6 +106,7 @@ checks:
     paths:
       - "extensions/**"
       - "eng/validate-plugins.mjs"
+      - "eng/edit-tutorial-install.test.mjs"
       - ".github/workflows/validate-canvas-extensions.yml"
     required: true
     contribution_steps: ["^Validate changed extensions$"]
@@ -130,6 +131,9 @@ checks:
       - "skills/**"
       - "eng/validate-skills.mjs"
       - "eng/yaml-parser.mjs"
+      - "eng/webmcpify-skill.test.mjs"
+      - "eng/aspire-skill-install.test.mjs"
+      - "eng/microsoft-learn-cross-spawn.test.mjs"
       - ".github/workflows/validate-skills.yml"
     required: true
     contribution_steps: ["^Validate skills$"]

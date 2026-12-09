@@ -56,6 +56,7 @@ If the user supplies a focus area (for example: "architecture only" or "testing 
    python3 "$SKILL_ROOT/scripts/scan.py" --output docs/codebase/.codebase-scan.txt
    ```
    Where `$SKILL_ROOT` is the absolute path to the skill folder. Works on Windows, macOS, and Linux.
+   The script refuses an `--output` path outside the project root or one that passes through a symbolic link; if it does, stop and tell the user rather than choosing another path.
 
    **Quick start:** If you have the path inline:
    ```bash
