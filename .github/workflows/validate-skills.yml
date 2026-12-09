@@ -7,6 +7,9 @@ on:
       - "skills/**"
       - "eng/validate-skills.mjs"
       - "eng/yaml-parser.mjs"
+      - "eng/webmcpify-skill.test.mjs"
+      - "eng/aspire-skill-install.test.mjs"
+      - "eng/microsoft-learn-cross-spawn.test.mjs"
       - ".github/workflows/validate-skills.yml"
 
 permissions:
@@ -33,3 +36,12 @@ jobs:
 
       - name: Validate skills
         run: npm run skill:validate
+
+      - name: Test webmcpify skill instructions
+        run: node --test eng/webmcpify-skill.test.mjs
+
+      - name: Check Aspire skill CLI install guidance
+        run: node --test eng/aspire-skill-install.test.mjs
+
+      - name: Check Microsoft skill cross-spawn pin
+        run: node --test eng/microsoft-learn-cross-spawn.test.mjs

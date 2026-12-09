@@ -113,6 +113,21 @@ export function stripEmoji(text: string): string {
     .trim();
 }
 
+/**
+ * Remove tags for plain heading text. The replacement runs until the string
+ * stops changing so a nested fragment cannot reassemble a tag such as
+ * `<script`, then any leftover bracket is escaped.
+ */
+function plainHeading(value: string): string {
+  let current = value;
+  let previous: string;
+  do {
+    previous = current;
+    current = current.replace(/<[^>]+>/g, "");
+  } while (current !== previous);
+  return current.replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
 /** Remove the markdown title because the article chassis already renders it. */
 export function stripLeadingH1(html: string): string {
   return html.replace(/^\s*<h1\b[^>]*>[\s\S]*?<\/h1>\s*/, "");
@@ -161,7 +176,7 @@ export function buildArticleSections(
       // the article body, but stripped down to plain text in the "In this
       // article" nav they read as stray glyphs — other Learning Hub pages
       // don't emoji-decorate their nav, so strip them here for consistency (#2962).
-      heading: stripEmoji(heading[2].replace(/<[^>]+>/g, "").trim()),
+      heading: stripEmoji(plainHeading(heading[2]).trim()),
       from: heading.index ?? 0,
     });
   }
