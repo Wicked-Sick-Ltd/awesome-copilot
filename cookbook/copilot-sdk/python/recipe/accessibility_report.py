@@ -214,11 +214,16 @@ async def main():
     print(f"\nAnalyzing: {url}")
     print("Please wait...\n")
 
+    # One prompt at a time, so an answer cannot be paired with another request's question.
+    prompt_lock = asyncio.Lock()
+
     async def confirm(question):
-        return (await ask(f"\n{question} (y/N): ")).lower() in ("y", "yes")
+        async with prompt_lock:
+            return (await ask(f"\n{question} (y/N): ")).lower() in ("y", "yes")
 
     async def refuse(reason):
-        await ask(f"\n{reason} Refused. Press Enter to continue: ")
+        async with prompt_lock:
+            await ask(f"\n{reason} Refused. Press Enter to continue: ")
         return False
 
     async def decide(request):
