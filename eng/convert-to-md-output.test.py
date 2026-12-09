@@ -48,9 +48,7 @@ def fake_markitdown(text):
 
 
 # The Word and Excel converters import StreamInfo from markitdown at call time.
-sys.modules.setdefault(
-    "markitdown", types.SimpleNamespace(StreamInfo=lambda **kwargs: types.SimpleNamespace(**kwargs))
-)
+sys.modules.setdefault("markitdown", types.SimpleNamespace(StreamInfo=types.SimpleNamespace))
 
 
 def fake_fitz():
