@@ -1,6 +1,6 @@
 import { stat } from "node:fs/promises";
 import path from "node:path";
-import { getAnalyzerCommands } from "../core/analyzer-commands.mjs";
+import { getAnalyzerCommands, getLocalAppDataDirectory } from "../core/analyzer-commands.mjs";
 import { execWindowsProgramAsync } from "../core/windows-processes.mjs";
 
 const NPM_CLI_TIMEOUT_MS = 10_000;
@@ -20,8 +20,7 @@ function getDirectoryAggregate(result, directoryPath) {
 }
 
 async function getConfiguredCachePath() {
-    const localAppData = process.env.LOCALAPPDATA ?? path.join(process.env.USERPROFILE ?? "", "AppData", "Local");
-    const defaultPath = path.resolve(localAppData, "npm-cache");
+    const defaultPath = path.join(getLocalAppDataDirectory(), "npm-cache");
     try {
         const { stdout } = await execWindowsProgramAsync("npm.cmd", ["config", "get", "cache"], {
             windowsHide: true,
