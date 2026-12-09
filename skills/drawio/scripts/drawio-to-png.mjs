@@ -12,7 +12,7 @@
 
 import { readFileSync, writeFileSync, readdirSync, statSync } from "fs";
 import { join, basename, dirname, resolve } from "path";
-import { spawnSync } from "child_process";
+import { execFileSync, spawnSync } from "child_process";
 import { inflateRawSync } from "zlib";
 import puppeteer from "puppeteer-core";
 
@@ -194,11 +194,12 @@ function findDrawioCliPath() {
 
 function exportWithDrawioCli(drawioPath, input, output) {
   const args = ["-x", "-f", "png", "-e", "-b", "10", "-o", output, input];
-  const result = spawnSync(drawioPath, args, { encoding: "utf-8" });
-  if (result.status !== 0) {
-    const stderr = (result.stderr || "").trim();
-    const stdout = (result.stdout || "").trim();
-    throw new Error(stderr || stdout || `draw.io CLI failed with exit code ${result.status}`);
+  try {
+    execFileSync(drawioPath, args, { encoding: "utf-8", shell: false });
+  } catch (error) {
+    const stderr = String(error.stderr || "").trim();
+    const stdout = String(error.stdout || "").trim();
+    throw new Error(stderr || stdout || `draw.io CLI failed with exit code ${error.status}`);
   }
 }
 

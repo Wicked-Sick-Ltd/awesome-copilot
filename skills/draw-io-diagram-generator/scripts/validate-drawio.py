@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import sys
 import xml.etree.ElementTree as ET
+from defusedxml.ElementTree import parse as parse_xml
+from defusedxml.common import DefusedXmlException
 from pathlib import Path
 
 
@@ -27,8 +29,8 @@ def validate_file(path: Path) -> list[str]:
 
     # --- XML well-formedness ---
     try:
-        tree = ET.parse(path)
-    except ET.ParseError as exc:
+        tree = parse_xml(path)
+    except (ET.ParseError, DefusedXmlException) as exc:
         return [f"XML parse error: {exc}"]
 
     root = tree.getroot()
