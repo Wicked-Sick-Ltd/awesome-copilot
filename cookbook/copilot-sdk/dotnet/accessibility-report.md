@@ -5,6 +5,7 @@ Build a CLI tool that analyzes web page accessibility using the Playwright MCP s
 > **Runnable example:** [recipe/accessibility-report.cs](recipe/accessibility-report.cs)
 >
 > ```bash
+> npm ci --prefix ../playwright-mcp
 > dotnet run recipe/accessibility-report.cs
 > ```
 
@@ -18,7 +19,11 @@ You want to audit a website's accessibility compliance. This tool navigates to a
 dotnet add package GitHub.Copilot.SDK
 ```
 
-You also need `npx` available (Node.js installed) for the Playwright MCP server.
+You also need Node.js and the pinned Playwright MCP server from [`../playwright-mcp`](../playwright-mcp). Install it with `npm ci`, which verifies every package against the integrity hashes in its `package-lock.json`:
+
+```bash
+npm ci --prefix ../playwright-mcp
+```
 
 ## Usage
 
@@ -35,6 +40,7 @@ dotnet run recipe/accessibility-report.cs
 // The GitHub.Copilot.SDK package exposes the GitHub.Copilot namespace.
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -197,6 +203,11 @@ var playwrightConfig = TargetUrl.WritePlaywrightConfig(configDir.FullName, host,
 await using var client = new CopilotClient();
 await client.StartAsync();
 
+// Installed by `npm ci` in ../../playwright-mcp, which verifies every package against its lockfile.
+var baseDirectory = Path.GetDirectoryName(SourceFilePath())!;
+var playwrightRelativePath = Path.Join("..", "..", "playwright-mcp", "node_modules", "@playwright", "mcp", "cli.js");
+var playwrightMcpCli = Path.GetFullPath(playwrightRelativePath, baseDirectory);
+
 // Create a session with Playwright MCP server
 await using var session = await client.CreateSessionAsync(new SessionConfig
 {
@@ -212,8 +223,8 @@ await using var session = await client.CreateSessionAsync(new SessionConfig
     ["playwright"] =
         new McpStdioServerConfig
         {
-          Command = "npx",
-          Args = ["@playwright/mcp@latest", "--isolated", "--config", playwrightConfig],
+          Command = "node",
+          Args = [playwrightMcpCli, "--isolated", "--config", playwrightConfig],
           Tools = playwrightTools
         }
   },
@@ -365,6 +376,8 @@ if (generateTests == "y" || generateTests == "yes")
 
 configDir.Delete(recursive: true);
 
+static string SourceFilePath([CallerFilePath] string path = "") => path;
+
 static class TargetUrl
 {
   static readonly string[] NonPublicSuffixes =
@@ -507,7 +520,7 @@ static class TargetUrl
 
 ## How it works
 
-1. **Playwright MCP server**: Configures a local MCP server running `@playwright/mcp`, limited to the `browser_navigate` and `browser_snapshot` tools, with a browser that can reach only the host you entered
+1. **Playwright MCP server**: Configures a local MCP server running the lockfile-pinned `@playwright/mcp` install, limited to the `browser_navigate` and `browser_snapshot` tools, with a browser that can reach only the host you entered
 2. **Streaming output**: Uses `Streaming = true` and `AssistantMessageDeltaEvent` for real-time token-by-token output
 3. **Accessibility snapshot**: Playwright's `browser_snapshot` tool captures the full accessibility tree of the page
 4. **Structured report**: The prompt engineers a consistent WCAG-aligned report format with emoji severity indicators
@@ -518,7 +531,7 @@ static class TargetUrl
 
 ### MCP server configuration
 
-The recipe configures a local stdio MCP server (`McpStdioServerConfig`, launched via `npx`) that runs alongside the session:
+The recipe configures a local stdio MCP server (`McpStdioServerConfig`, launched with `node`) that runs alongside the session:
 
 ```csharp
 #pragma warning disable GHCP001 // Permission decisions are experimental.
@@ -530,12 +543,14 @@ McpServers = new Dictionary<string, McpServerConfig>()
 {
     ["playwright"] = new McpStdioServerConfig
     {
-        Command = "npx",
-        Args = ["@playwright/mcp@latest", "--isolated", "--config", playwrightConfig],
+        Command = "node",
+        Args = [playwrightMcpCli, "--isolated", "--config", playwrightConfig],
         Tools = ["browser_navigate", "browser_snapshot"]
     }
 }
 ```
+
+`playwrightMcpCli` points at the `cli.js` installed by `npm ci` in `../playwright-mcp`. Running a fixed install avoids `npx` resolving whatever version is currently published under a tag every time the recipe starts.
 
 The session can open only the URL you entered:
 

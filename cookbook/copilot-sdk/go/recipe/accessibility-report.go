@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -321,6 +322,10 @@ func main() {
 	}
 	defer client.Stop()
 
+	// Installed by `npm ci` in ../../playwright-mcp, which verifies every package against its lockfile.
+	_, thisFile, _, _ := runtime.Caller(0)
+	playwrightMCPCLI := filepath.Join(filepath.Dir(thisFile), "..", "..", "playwright-mcp", "node_modules", "@playwright", "mcp", "cli.js")
+
 	session, err := client.CreateSession(ctx, &copilot.SessionConfig{
 		OnPermissionRequest: func(request copilot.PermissionRequest, _ copilot.PermissionInvocation) (rpc.PermissionDecision, error) {
 			if decide(request) {
@@ -332,8 +337,8 @@ func main() {
 		Streaming: copilot.Bool(true),
 		MCPServers: map[string]copilot.MCPServerConfig{
 			"playwright": copilot.MCPStdioServerConfig{
-				Command: "npx",
-				Args:    []string{"@playwright/mcp@latest", "--isolated", "--config", playwrightConfig},
+				Command: "node",
+				Args:    []string{playwrightMCPCLI, "--isolated", "--config", playwrightConfig},
 				Tools:   playwrightTools,
 			},
 		},

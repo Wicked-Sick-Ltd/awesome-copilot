@@ -5,6 +5,7 @@ Build a CLI tool that analyzes web page accessibility using the Playwright MCP s
 > **Runnable example:** [recipe/accessibility-report.go](recipe/accessibility-report.go)
 >
 > ```bash
+> npm ci --prefix ../playwright-mcp
 > go run recipe/accessibility-report.go
 > ```
 
@@ -18,7 +19,11 @@ You want to audit a website's accessibility compliance. This tool navigates to a
 go get github.com/github/copilot-sdk/go
 ```
 
-You also need `npx` available (Node.js installed) for the Playwright MCP server.
+You also need Node.js and the pinned Playwright MCP server from [`../playwright-mcp`](../playwright-mcp). Install it with `npm ci`, which verifies every package against the integrity hashes in its `package-lock.json`:
+
+```bash
+npm ci --prefix ../playwright-mcp
+```
 
 ## Usage
 
@@ -44,6 +49,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -353,6 +359,10 @@ func main() {
 	}
 	defer client.Stop()
 
+	// Installed by `npm ci` in ../../playwright-mcp, which verifies every package against its lockfile.
+	_, thisFile, _, _ := runtime.Caller(0)
+	playwrightMCPCLI := filepath.Join(filepath.Dir(thisFile), "..", "..", "playwright-mcp", "node_modules", "@playwright", "mcp", "cli.js")
+
 	session, err := client.CreateSession(ctx, &copilot.SessionConfig{
 		OnPermissionRequest: func(request copilot.PermissionRequest, _ copilot.PermissionInvocation) (rpc.PermissionDecision, error) {
 			if decide(request) {
@@ -364,8 +374,8 @@ func main() {
 		Streaming: copilot.Bool(true),
 		MCPServers: map[string]copilot.MCPServerConfig{
 			"playwright": copilot.MCPStdioServerConfig{
-				Command: "npx",
-				Args:    []string{"@playwright/mcp@latest", "--isolated", "--config", playwrightConfig},
+				Command: "node",
+				Args:    []string{playwrightMCPCLI, "--isolated", "--config", playwrightConfig},
 				Tools:   playwrightTools,
 			},
 		},
@@ -529,7 +539,7 @@ func main() {
 
 ## How it works
 
-1. **Playwright MCP server**: Configures a local MCP server running `@playwright/mcp`, limited to the `browser_navigate` and `browser_snapshot` tools, with a browser that can reach only the host you entered
+1. **Playwright MCP server**: Configures a local MCP server running the lockfile-pinned `@playwright/mcp` install, limited to the `browser_navigate` and `browser_snapshot` tools, with a browser that can reach only the host you entered
 2. **Streaming output**: Uses `Streaming: true` and `AssistantMessageDeltaData` events for real-time token-by-token output
 3. **Accessibility snapshot**: Playwright's `browser_snapshot` tool captures the full accessibility tree of the page
 4. **Structured report**: The prompt engineers a consistent WCAG-aligned report format with emoji severity indicators
@@ -552,13 +562,15 @@ session, err := client.CreateSession(ctx, &copilot.SessionConfig{
 	},
 	MCPServers: map[string]copilot.MCPServerConfig{
 		"playwright": copilot.MCPStdioServerConfig{
-			Command: "npx",
-			Args:    []string{"@playwright/mcp@latest", "--isolated", "--config", playwrightConfig},
+			Command: "node",
+			Args:    []string{playwrightMCPCLI, "--isolated", "--config", playwrightConfig},
 			Tools:   []string{"browser_navigate", "browser_snapshot"},
 		},
 	},
 })
 ```
+
+`playwrightMCPCLI` points at the `cli.js` installed by `npm ci` in `../playwright-mcp`. Running a fixed install avoids `npx` resolving whatever version is currently published under a tag every time the recipe starts.
 
 The session can open only the URL you entered:
 

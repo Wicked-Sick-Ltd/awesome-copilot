@@ -3,6 +3,7 @@
 // The GitHub.Copilot.SDK package exposes the GitHub.Copilot namespace.
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -165,6 +166,11 @@ var playwrightConfig = TargetUrl.WritePlaywrightConfig(configDir.FullName, host,
 await using var client = new CopilotClient();
 await client.StartAsync();
 
+// Installed by `npm ci` in ../../playwright-mcp, which verifies every package against its lockfile.
+var baseDirectory = Path.GetDirectoryName(SourceFilePath())!;
+var playwrightRelativePath = Path.Join("..", "..", "playwright-mcp", "node_modules", "@playwright", "mcp", "cli.js");
+var playwrightMcpCli = Path.GetFullPath(playwrightRelativePath, baseDirectory);
+
 // Create a session with Playwright MCP server
 await using var session = await client.CreateSessionAsync(new SessionConfig
 {
@@ -180,8 +186,8 @@ await using var session = await client.CreateSessionAsync(new SessionConfig
     ["playwright"] =
         new McpStdioServerConfig
         {
-          Command = "npx",
-          Args = ["@playwright/mcp@latest", "--isolated", "--config", playwrightConfig],
+          Command = "node",
+          Args = [playwrightMcpCli, "--isolated", "--config", playwrightConfig],
           Tools = playwrightTools
         }
   },
@@ -332,6 +338,8 @@ if (generateTests == "y" || generateTests == "yes")
 }
 
 configDir.Delete(recursive: true);
+
+static string SourceFilePath([CallerFilePath] string path = "") => path;
 
 static class TargetUrl
 {

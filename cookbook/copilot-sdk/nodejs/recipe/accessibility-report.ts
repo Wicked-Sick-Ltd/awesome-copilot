@@ -7,6 +7,12 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as readline from "node:readline";
+import { fileURLToPath } from "node:url";
+
+// Installed by `npm ci` in ../../playwright-mcp, which verifies every package against its lockfile.
+const playwrightMcpCli = fileURLToPath(
+    new URL("../../playwright-mcp/node_modules/@playwright/mcp/cli.js", import.meta.url)
+);
 
 // ============================================================================
 // Target URL validation
@@ -310,8 +316,8 @@ async function main() {
         mcpServers: {
             playwright: {
                 type: "local",
-                command: "npx",
-                args: ["@playwright/mcp@latest", "--isolated", "--config", playwrightConfig],
+                command: "node",
+                args: [playwrightMcpCli, "--isolated", "--config", playwrightConfig],
                 tools: PLAYWRIGHT_TOOLS,
             },
         },
