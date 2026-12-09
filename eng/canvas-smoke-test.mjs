@@ -1290,22 +1290,29 @@ export function copilotLaunch(args, hooks = {}) {
   const platform = hooks.platform ?? process.platform;
   if (platform !== "win32") return { file: "copilot", args, shell: false };
 
-  const located = hooks.locate ? hooks.locate() : locateWindowsCopilot();
-  if (!located) return null;
-  if (/\.exe$/i.test(located)) return { file: located, args, shell: false };
-
-  const script = windowsShimScript(located, hooks);
-  if (!script) return null;
-  const besideNode = path.win32.join(path.win32.dirname(located), "node.exe");
   const exists = hooks.exists ?? fs.existsSync;
-  const file = exists(besideNode) ? besideNode : (hooks.execPath ?? process.execPath);
-  return { file, args: [script, ...args], shell: false };
+  for (const located of windowsCopilotCandidates(hooks)) {
+    if (/\.exe$/i.test(located)) return { file: located, args, shell: false };
+    if (!/\.cmd$/i.test(located)) continue;
+    const script = windowsShimScript(located, hooks);
+    if (!script) continue;
+    const besideNode = path.win32.join(path.win32.dirname(located), "node.exe");
+    const file = exists(besideNode) ? besideNode : (hooks.execPath ?? process.execPath);
+    return { file, args: [script, ...args], shell: false };
+  }
+  return null;
+}
+
+function windowsCopilotCandidates(hooks) {
+  const located = hooks.locate ? hooks.locate() : locateWindowsCopilot();
+  const lines = Array.isArray(located) ? located : String(located ?? "").split(/\r?\n/);
+  return lines.map((line) => String(line).trim()).filter(Boolean);
 }
 
 function locateWindowsCopilot() {
   const probe = spawnSync("where.exe", ["copilot"], { encoding: "utf8", shell: false });
-  if (probe.status !== 0) return null;
-  return probe.stdout.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? null;
+  if (probe.status !== 0) return [];
+  return probe.stdout;
 }
 
 function windowsShimScript(cmdPath, hooks) {

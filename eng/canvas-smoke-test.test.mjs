@@ -775,6 +775,43 @@ test("Windows Copilot launch reads the npm shim and does not use a shell", () =>
   assert.equal(unreadable, null);
 });
 
+test("Windows Copilot lookup skips an extensionless wrapper when copilot.cmd is also listed", () => {
+  const marketplace = "C:\\smoke\\market place & calc.exe";
+  const shim = 'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\node_modules\\@github\\copilot\\index.js" %*';
+  const script = "C:\\npm\\node_modules\\@github\\copilot\\index.js";
+  const read = [];
+  const launch = copilotLaunch(["plugin", "marketplace", "add", marketplace], {
+    platform: "win32",
+    locate: () => "C:\\npm\\copilot\r\nC:\\npm\\copilot.cmd\r\n",
+    readFile: (file) => {
+      read.push(file);
+      return shim;
+    },
+    exists: (file) => file === script,
+    execPath: "C:\\node\\node.exe",
+  });
+
+  assert.deepEqual(read, ["C:\\npm\\copilot.cmd"]);
+  assert.equal(launch.shell, false);
+  assert.equal(launch.file, "C:\\node\\node.exe");
+  assert.deepEqual(launch.args, [script, "plugin", "marketplace", "add", marketplace]);
+
+  const executable = copilotLaunch(["plugin", "list"], {
+    platform: "win32",
+    locate: () => ["C:\\npm\\copilot", "C:\\Program Files\\Copilot\\copilot.exe"],
+  });
+  assert.equal(executable.shell, false);
+  assert.equal(executable.file, "C:\\Program Files\\Copilot\\copilot.exe");
+  assert.deepEqual(executable.args, ["plugin", "list"]);
+
+  const onlyWrapper = copilotLaunch(["plugin", "list"], {
+    platform: "win32",
+    locate: () => "C:\\npm\\copilot",
+    readFile: () => "#!/bin/sh\nexec node copilot.js \"$@\"\n",
+  });
+  assert.equal(onlyWrapper, null);
+});
+
 test("unsafe extension references in plugin manifests are rejected and never materialized", async () => {
   assert.equal(isSafeExtensionId("orb"), true);
   for (const id of ["..", "../x", "a/b", "", ".hidden"]) assert.equal(isSafeExtensionId(id), false, id);
