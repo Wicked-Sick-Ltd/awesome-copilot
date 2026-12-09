@@ -60,11 +60,30 @@ function truncateOutput(value) {
   return `${normalized.slice(0, MAX_OUTPUT_LENGTH)}\n...output truncated...`;
 }
 
-function runCommand(command, args, options = {}) {
-  const result = spawnSync(command, args, {
+export function runCommand(command, args, options = {}) {
+  const spawnOptions = {
     encoding: "utf8",
     ...options,
-  });
+    shell: false,
+  };
+  // The program name is a literal. Callers cannot point this helper at another executable.
+  let result = null;
+  if (command === "git") {
+    result = spawnSync("git", args, spawnOptions);
+  } else if (command === "bash") {
+    result = spawnSync("bash", args, spawnOptions);
+  } else if (command === "copilot") {
+    result = spawnSync("copilot", args, spawnOptions);
+  }
+  if (!result) {
+    return {
+      exitCode: 1,
+      stdout: "",
+      stderr: "",
+      output: "",
+      error: `Refusing unexpected command: ${command}`,
+    };
+  }
 
   return {
     exitCode: typeof result.status === "number" ? result.status : 1,

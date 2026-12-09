@@ -22,6 +22,7 @@ import {
   readRegularFile,
   renderMarkdownReport,
   runCanvasSmokeTest,
+  runCommand,
   stripComments,
   unsafeExtensionRefs,
   unsafePathReason,
@@ -697,6 +698,18 @@ function splitMarkdownRow(line) {
   cells.push(current);
   return cells;
 }
+
+test("smoke-test commands run node without a shell and refuse unexpected programs", () => {
+  const ran = runCommand(process.execPath, ["-e", "process.stdout.write('ok')"]);
+  assert.equal(ran.status, 0);
+  assert.match(ran.output, /^ok$/);
+
+  const marker = path.join(os.tmpdir(), `canvas-smoke-refused-${process.pid}`);
+  const refused = runCommand("touch", [marker]);
+  assert.equal(refused.status, 1);
+  assert.match(refused.error, /Refusing unexpected command: touch/);
+  assert.equal(fs.existsSync(marker), false);
+});
 
 test("unsafe extension references in plugin manifests are rejected and never materialized", async () => {
   assert.equal(isSafeExtensionId("orb"), true);

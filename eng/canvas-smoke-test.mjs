@@ -1281,13 +1281,25 @@ function commandAvailable(command) {
   return probe.status === 0;
 }
 
-function runCommand(command, args, options = {}) {
-  const result = spawnSync(command, args, {
+export function runCommand(command, args, options = {}) {
+  const spawnOptions = {
     encoding: "utf8",
     timeout: 5 * 60 * 1000,
-    shell: process.platform === "win32",
     ...options,
-  });
+    shell: false,
+  };
+  let result = null;
+  if (command === process.execPath) {
+    result = spawnSync(process.execPath, args, spawnOptions);
+  } else if (command === "copilot") {
+    result = spawnSync("copilot", args, { // nosemgrep: spawn-shell-true, javascript.lang.security.audit.spawn-shell-true.spawn-shell-true - Windows needs a shell to launch the copilot .cmd shim; arguments stay an array
+      ...spawnOptions,
+      shell: process.platform === "win32", // nosemgrep: spawn-shell-true, javascript.lang.security.audit.spawn-shell-true.spawn-shell-true - Windows needs a shell to launch the copilot .cmd shim; arguments stay an array
+    });
+  }
+  if (!result) {
+    return { status: 1, output: "", error: `Refusing unexpected command: ${command}` };
+  }
   const output = `${result.stdout ?? ""}\n${result.stderr ?? ""}`.trim();
   return { status: typeof result.status === "number" ? result.status : 1, output: output.slice(-4000), error: result.error?.message };
 }

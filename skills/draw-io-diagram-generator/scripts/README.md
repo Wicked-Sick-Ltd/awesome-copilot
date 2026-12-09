@@ -5,7 +5,7 @@ Utility scripts for working with `.drawio` diagram files in the cxp-bu-order-ms 
 ## Requirements
 
 - Python 3.8+
-- No external dependencies (uses standard library only: `xml.etree.ElementTree`, `argparse`, `json`, `sys`, `pathlib`)
+- `defusedxml` (`pip install -r requirements.txt`) to parse `.drawio` XML without XML external entities
 
 ## Scripts
 
