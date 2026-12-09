@@ -245,7 +245,17 @@ test("known-folder lookup, Recycle Bin and OneDrive helpers do not run a planted
 test("confirmed analyzer commands do not run planted docker, uv, npm or cmd", async () => {
     for (const analyzerId of ["docker-images", "npm-cache", "uv-cache"]) {
         for (const command of modules.commands.getAnalyzerCommands(analyzerId)) {
-            await captureLaunches(() => modules.commands.executeAnalyzerCommand(analyzerId, command.id, true));
+            const captured = await captureLaunches(
+                () => modules.commands.executeAnalyzerCommand(analyzerId, command.id, true, command.targetPath),
+            );
+            if (analyzerId === "uv-cache") {
+                // uv must act on the managed cache only: no project config, no inherited UV_* settings.
+                const { args, options } = captured.at(-1);
+                const line = args.join(" ");
+                assert.match(line, /--no-config/);
+                assert.ok(line.includes(`--cache-dir ${command.targetPath}`), line);
+                assert.deepEqual(Object.keys(options.env).filter((key) => /^UV_/i.test(key)), []);
+            }
         }
     }
 });
