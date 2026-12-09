@@ -57,9 +57,16 @@ function Get-WinAppSdkVersionFromDirectoryPackagesProps {
     try {
         [xml]$xml = Get-Content $propsFile -Raw
         $node = $xml.SelectNodes('//PackageVersion') |
-            Where-Object { $_.Include -eq 'Microsoft.WindowsAppSDK' } |
+            Where-Object { $_.GetAttribute('Include') -eq 'Microsoft.WindowsAppSDK' } |
             Select-Object -First 1
-        if ($node) { return $node.Version }
+        if ($node) {
+            $version = $node.GetAttribute('Version')
+            if (-not $version) {
+                $versionElement = $node.SelectSingleNode('Version')
+                if ($versionElement) { $version = $versionElement.InnerText }
+            }
+            return [string]$version
+        }
     } catch {
         Write-Verbose "Could not parse $propsFile : $_"
     }
@@ -77,19 +84,35 @@ function Get-WinAppSdkVersionFromPackagesConfig {
     try {
         [xml]$xml = Get-Content $configFile -Raw
         $node = $xml.SelectNodes('//package') |
-            Where-Object { $_.id -eq 'Microsoft.WindowsAppSDK' } |
+            Where-Object { $_.GetAttribute('id') -eq 'Microsoft.WindowsAppSDK' } |
             Select-Object -First 1
-        if ($node) { return $node.version }
+        if ($node) { return [string]$node.GetAttribute('version') }
     } catch {
         Write-Verbose "Could not parse $configFile : $_"
     }
     return $null
 }
 
+function Test-WinAppSdkVersion {
+    <#
+    .SYNOPSIS
+        True when the value is a plain NuGet version (digits and dots, optional
+        prerelease/metadata labels). The value comes from repo files and is
+        forwarded as an MSBuild -p: switch, which treats ';' and ',' as property
+        separators, so anything outside this pattern must not reach the command line.
+    #>
+    param([string]$Version)
+    return $Version -cmatch '^[0-9]+(\.[0-9]+){0,3}(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?\z'
+}
+
 # Try Directory.Packages.props first (CPM), then packages.config
 $winAppSdkVersion = Get-WinAppSdkVersionFromDirectoryPackagesProps -RepoRoot $root
 if (-not $winAppSdkVersion) {
     $winAppSdkVersion = Get-WinAppSdkVersionFromPackagesConfig -RepoRoot $root
+}
+if ($winAppSdkVersion -and -not (Test-WinAppSdkVersion -Version $winAppSdkVersion)) {
+    Write-Warning "Ignoring WinAppSDK version from repo root because it is not a plain NuGet version (digits and dots, optional prerelease label)."
+    $winAppSdkVersion = $null
 }
 if ($winAppSdkVersion) {
     Write-Host "Detected WinAppSDK version from repo: $winAppSdkVersion" -ForegroundColor Cyan
