@@ -784,7 +784,9 @@ def lock_macos_process_creation(ctypes):
     sandbox_init.restype = ctypes.c_int
     sandbox_init.argtypes = [ctypes.c_char_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_char_p)]
     error = ctypes.c_char_p()
-    profile = b"(version 1)(allow default)(deny process-fork)(deny process-exec*)"
+    # The audit hook lives in the cell's own interpreter, so signalling other
+    # processes is also denied here, where a cell cannot undo it.
+    profile = b"(version 1)(allow default)(deny process-fork)(deny process-exec*)(deny signal)(allow signal (target self))"
     if sandbox_init(profile, 0, ctypes.byref(error)) != 0:
         detail = error.value.decode("utf-8", "replace") if error.value else "sandbox_init failed"
         raise OSError(detail)
@@ -907,8 +909,8 @@ def seccomp_program(arch, check_x32, numbers):
         (ret, 0, 0, allow),
         "ioctl", (load, 0, 0, args1), (jeq, "deny", 0, 0x8901), (jeq, "deny", 0, 0x8902),
         (ret, 0, 0, allow),
-        "prlimit", (load, 0, 0, args0), (jeq, 0, "deny", 0),
-        (ret, 0, 0, allow),
+        "prlimit", (load, 0, 0, args0), (jeq, "own_limits", 0, 0), (jeq, 0, "deny", os.getpid()),
+        "own_limits", (ret, 0, 0, allow),
         "deny", (ret, 0, 0, deny),
     ]
     labels = {}
