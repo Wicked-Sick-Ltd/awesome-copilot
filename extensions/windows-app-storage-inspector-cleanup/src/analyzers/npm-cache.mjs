@@ -1,14 +1,8 @@
-import { execFile } from "node:child_process";
 import { stat } from "node:fs/promises";
 import path from "node:path";
-import { promisify } from "node:util";
-import {
-    getAnalyzerCommands,
-    getLocalAppDataDirectory,
-    getToolWorkingDirectory,
-} from "../core/analyzer-commands.mjs";
+import { getAnalyzerCommands, getLocalAppDataDirectory } from "../core/analyzer-commands.mjs";
+import { execWindowsProgramAsync } from "../core/windows-processes.mjs";
 
-const execFileAsync = promisify(execFile);
 const NPM_CLI_TIMEOUT_MS = 10_000;
 
 function normalize(filePath) {
@@ -28,8 +22,7 @@ function getDirectoryAggregate(result, directoryPath) {
 async function getConfiguredCachePath() {
     const defaultPath = path.join(getLocalAppDataDirectory(), "npm-cache");
     try {
-        const { stdout } = await execFileAsync("npm.cmd", ["config", "get", "cache"], {
-            cwd: getToolWorkingDirectory(),
+        const { stdout } = await execWindowsProgramAsync("npm.cmd", ["config", "get", "cache"], {
             windowsHide: true,
             timeout: NPM_CLI_TIMEOUT_MS,
             maxBuffer: 1024 * 1024,

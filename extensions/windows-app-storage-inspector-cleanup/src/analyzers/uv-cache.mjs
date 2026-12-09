@@ -1,15 +1,12 @@
-import { execFile } from "node:child_process";
 import { stat } from "node:fs/promises";
 import path from "node:path";
-import { promisify } from "node:util";
 import {
     getAnalyzerCommands,
-    getToolWorkingDirectory,
     getUvCacheDirectory,
     getUvRootDirectory,
 } from "../core/analyzer-commands.mjs";
+import { execWindowsProgramAsync } from "../core/windows-processes.mjs";
 
-const execFileAsync = promisify(execFile);
 const UV_CLI_TIMEOUT_MS = 10_000;
 
 function normalize(filePath) {
@@ -28,8 +25,7 @@ function getDirectoryAggregate(result, directoryPath) {
 
 async function getConfiguredCachePath(defaultCachePath) {
     try {
-        const { stdout } = await execFileAsync("uv.exe", ["cache", "dir"], {
-            cwd: getToolWorkingDirectory(),
+        const { stdout } = await execWindowsProgramAsync("uv.exe", ["cache", "dir"], {
             windowsHide: true,
             timeout: UV_CLI_TIMEOUT_MS,
             maxBuffer: 1024 * 1024,

@@ -58,6 +58,13 @@ async function exists(filePath) {
     }
 }
 
+// Programs are launched by absolute path from System32, so this end-to-end run
+// needs Windows. test/process-launch.test.mjs checks the uv arguments elsewhere.
+if (process.platform !== "win32") {
+    console.log("uv-cache-commands: skipped (requires Windows)");
+    process.exit(0);
+}
+
 const sandbox = await mkdtemp(path.join(os.tmpdir(), "uv-cache-command-test-"));
 const localAppData = path.join(sandbox, "LocalAppData");
 const managedCache = path.join(localAppData, "uv", "cache");

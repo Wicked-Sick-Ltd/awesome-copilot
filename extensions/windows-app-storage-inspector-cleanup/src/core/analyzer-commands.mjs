@@ -1,6 +1,6 @@
-import { execFile } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
+import { execWindowsProgram } from "./windows-processes.mjs";
 
 const COMMAND_TIMEOUT_MS = 120_000;
 const MAX_OUTPUT_BYTES = 1_048_576;
@@ -15,13 +15,6 @@ export function getUvRootDirectory() {
 
 export function getUvCacheDirectory() {
     return path.join(getUvRootDirectory(), "cache");
-}
-
-// Package managers read project configuration (uv.toml, pyproject.toml, .npmrc)
-// from the working directory and its parents, so tools must never start inside
-// the workspace the host process happens to run in.
-export function getToolWorkingDirectory() {
-    return os.homedir();
 }
 
 function withoutUvEnvironment(environment) {
@@ -95,8 +88,8 @@ const COMMANDS = {
             description: "Checks npm cache integrity offline and removes invalid cache content when npm identifies it.",
             requiresElevation: false,
             requiresConfirmation: false,
-            executable: "cmd.exe",
-            arguments: ["/d", "/s", "/c", "npm.cmd cache verify"],
+            executable: "npm.cmd",
+            arguments: ["cache", "verify"],
         },
         {
             id: "npm-cache-clean",
@@ -106,8 +99,8 @@ const COMMANDS = {
             description: "Removes cached package data to reclaim disk space. Future package installs download required data again.",
             requiresElevation: false,
             requiresConfirmation: true,
-            executable: "cmd.exe",
-            arguments: ["/d", "/s", "/c", "npm.cmd cache clean --force"],
+            executable: "npm.cmd",
+            arguments: ["cache", "clean", "--force"],
         },
     ],
     "uv-cache": [
@@ -183,8 +176,7 @@ function runProcess(command) {
     let childProcess;
     const promise = new Promise((resolve, reject) => {
         try {
-            childProcess = execFile(command.executable, command.arguments, {
-                cwd: getToolWorkingDirectory(),
+            childProcess = execWindowsProgram(command.executable, command.arguments, {
                 env: command.env ?? process.env,
                 windowsHide: true,
                 timeout: COMMAND_TIMEOUT_MS,
@@ -208,21 +200,25 @@ function runProcess(command) {
             }
             if (process.platform === "win32" && Number.isInteger(childProcess.pid)) {
                 return new Promise((resolve, reject) => {
-                    execFile(
-                        "taskkill.exe",
-                        ["/pid", String(childProcess.pid), "/t", "/f"],
-                        { windowsHide: true, timeout: 10_000 },
-                        (error, stdout, stderr) => {
-                            if (error) {
-                                reject(commandError(
-                                    "analyzer_command_cancellation_failed",
-                                    String(stderr || stdout || error.message).trim(),
-                                ));
-                                return;
-                            }
-                            resolve();
-                        },
-                    );
+                    try {
+                        execWindowsProgram(
+                            "taskkill.exe",
+                            ["/pid", String(childProcess.pid), "/t", "/f"],
+                            { windowsHide: true, timeout: 10_000 },
+                            (error, stdout, stderr) => {
+                                if (error) {
+                                    reject(commandError(
+                                        "analyzer_command_cancellation_failed",
+                                        String(stderr || stdout || error.message).trim(),
+                                    ));
+                                    return;
+                                }
+                                resolve();
+                            },
+                        );
+                    } catch (error) {
+                        reject(commandError("analyzer_command_cancellation_failed", error.message));
+                    }
                 });
             }
             childProcess.kill();
