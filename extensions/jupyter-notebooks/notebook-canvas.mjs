@@ -855,19 +855,6 @@ def under(path_value, roots):
     return any(path_value == root or root in path_value.parents for root in roots)
 
 IS_LINUX = sys.platform.startswith("linux")
-DENIED_EVENTS = {
-    "os.system", "os.posix_spawn", "os.spawn", "os.exec", "os.fork", "os.forkpty",
-    "os.startfile", "os.startfile/2",
-    "os.kill", "os.killpg", "os.pidfd_send_signal",
-    "signal.pthread_kill", "signal.pidfd_send_signal",
-    "_winapi.CreateProcess", "_winapi.OpenProcess", "_winapi.TerminateProcess",
-}
-SIGNAL_OWNER_FCNTL = {8, 10, 15} if IS_LINUX else set()
-if fcntl is not None:
-    SIGNAL_OWNER_FCNTL.update(
-        getattr(fcntl, name) for name in ("F_SETOWN", "F_SETOWN_EX", "F_SETSIG") if hasattr(fcntl, name)
-    )
-SIGNAL_OWNER_IOCTL = {0x8901, 0x8902} if IS_LINUX else {0x8004667C, 0x80047308}
 
 GENERIC_LINUX_SYSCALLS = {
     "kill": 129, "tkill": 130, "tgkill": 131, "rt_sigqueueinfo": 138, "rt_tgsigqueueinfo": 240,
@@ -969,14 +956,49 @@ def restrict_process_control():
         code = ctypes.get_errno()
         raise OSError(code, os.strerror(code))
 
-def audit(event, args):
-    if event.startswith(("socket.", "subprocess.", "ctypes.", "pty.")) or event in DENIED_EVENTS:
+def _signal_owner_commands():
+    commands = {8, 10, 15} if IS_LINUX else set()
+    if fcntl is not None:
+        commands.update(
+            getattr(fcntl, name) for name in ("F_SETOWN", "F_SETOWN_EX", "F_SETSIG") if hasattr(fcntl, name)
+        )
+    ioctl_commands = (0x8901, 0x8902) if IS_LINUX else (0x8004667C, 0x80047308)
+    return tuple(sorted(commands)), tuple(sorted(ioctl_commands))
+
+def _embed_signal_owner_commands(function, fcntl_commands, ioctl_commands):
+    # The runner is __main__, so a cell can clear module globals and replace the hook's
+    # __code__ or __defaults__. The denylist has to live in bytecode constants.
+    mapping = {
+        ("__notebook_fcntl_owner__",): tuple(fcntl_commands),
+        ("__notebook_ioctl_owner__",): tuple(ioctl_commands),
+        ("__notebook_hook_id__",): id(function),
+    }
+    code = function.__code__
+    if any(marker not in code.co_consts for marker in mapping):
+        raise RuntimeError("Notebook audit hook is missing signal-owner constants")
+    function.__code__ = code.replace(co_consts=tuple(mapping.get(item, item) for item in code.co_consts))
+
+def audit(event, args, _builtin_id=id):
+    if (
+        event == "object.__setattr__"
+        and len(args) > 1
+        and args[1] in ("__code__", "__defaults__")
+        and _builtin_id(args[0]) == ("__notebook_hook_id__",)
+    ):
+        raise PermissionError("The notebook audit hook cannot be modified")
+    if event.startswith(("socket.", "subprocess.", "ctypes.", "pty.")) or event in {
+        "os.system", "os.posix_spawn", "os.spawn", "os.exec", "os.fork", "os.forkpty",
+        "os.startfile", "os.startfile/2",
+        "os.kill", "os.killpg", "os.pidfd_send_signal",
+        "signal.pthread_kill", "signal.pidfd_send_signal",
+        "_winapi.CreateProcess", "_winapi.OpenProcess", "_winapi.TerminateProcess",
+    }:
         raise PermissionError(f"{event} is disabled in notebook execution")
     if event == "import" and args and args[0] == "_posixsubprocess":
         raise PermissionError("Loading _posixsubprocess is disabled in notebook execution")
-    if event == "fcntl.fcntl" and len(args) > 1 and args[1] in SIGNAL_OWNER_FCNTL:
+    if event == "fcntl.fcntl" and len(args) > 1 and args[1] in ("__notebook_fcntl_owner__",):
         raise PermissionError("Changing signal ownership is disabled in notebook execution")
-    if event == "fcntl.ioctl" and len(args) > 1 and (args[1] & 0xFFFFFFFF) in SIGNAL_OWNER_IOCTL:
+    if event == "fcntl.ioctl" and len(args) > 1 and (args[1] & 0xFFFFFFFF) in ("__notebook_ioctl_owner__",):
         raise PermissionError("Changing signal ownership is disabled in notebook execution")
     if event == "resource.prlimit" and args and args[0] not in (0, os.getpid()):
         raise PermissionError("Changing another process's limits is disabled in notebook execution")
@@ -1011,9 +1033,11 @@ def audit(event, args):
 
 try:
     restrict_process_control()
+    _embed_signal_owner_commands(audit, *_signal_owner_commands())
 except Exception as exc:
     sys.stderr.write(f"Notebook execution is unavailable because the process sandbox could not be enabled: {exc}\n")
     sys.exit(1)
+del _embed_signal_owner_commands, _signal_owner_commands
 sys.addaudithook(audit)
 
 def rich_repr(value):
