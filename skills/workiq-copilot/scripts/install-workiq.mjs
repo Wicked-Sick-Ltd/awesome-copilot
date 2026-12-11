@@ -15,15 +15,45 @@ export const WORKIQ_VERSION = "1.0.1";
 export const WORKIQ_INTEGRITY =
   "sha512-syOh4Py5hR3rh7kRHzYipxU2tJMzUfu7VBJ5bTzXCEh2S0BXVCZVu6TWmFYMmkTk8QEreMaqPMWQEy4aMBd/Xg==";
 
+// npm-cli.js for a shell-free Windows spawn. npm_execpath wins when it
+// names a .js file that exists; otherwise use the copy installed next to node.
+export function resolveNpmCliJs({ env = process.env, execPath = process.execPath } = {}) {
+  const fromEnv = env?.npm_execpath;
+  if (typeof fromEnv === "string" && fromEnv.endsWith(".js") && fs.existsSync(fromEnv)) {
+    return fromEnv;
+  }
+  const besideNode = path.join(path.dirname(execPath), "node_modules", "npm", "bin", "npm-cli.js");
+  if (fs.existsSync(besideNode)) return besideNode;
+  throw new Error(
+    "Could not find npm-cli.js. Expected npm_execpath to point to a .js file, or npm-cli.js next to node. Refusing to start a shell."
+  );
+}
+
+export function npmSpawnSpec(args, env = process.env, platform = process.platform) {
+  if (platform === "win32") {
+    return {
+      command: process.execPath,
+      args: [resolveNpmCliJs({ env }), ...args],
+      shell: false,
+    };
+  }
+  return { command: "npm", args, shell: false };
+}
+
 function npm(args, env) {
-  const isWindows = process.platform === "win32";
+  let spec;
+  try {
+    spec = npmSpawnSpec(args, env);
+  } catch (error) {
+    return Promise.reject(error);
+  }
   return new Promise((resolve, reject) => {
-    // npm.cmd can only be started through a shell on Windows.
-    const child = spawn(
-      isWindows ? "npm.cmd" : "npm",
-      isWindows ? args.map((arg) => `"${arg}"`) : args,
-      { env, shell: isWindows, stdio: ["ignore", "pipe", "inherit"] }
-    );
+    const child = spawn(spec.command, spec.args, {
+      env,
+      shell: false,
+      stdio: ["ignore", "pipe", "inherit"],
+      windowsHide: true,
+    });
     let stdout = "";
     child.stdout.on("data", (chunk) => (stdout += chunk));
     child.on("error", reject);
