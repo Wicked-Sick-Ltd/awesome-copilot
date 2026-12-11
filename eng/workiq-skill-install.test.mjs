@@ -182,6 +182,12 @@ test("the WorkIQ skill still tells the agent how to get WorkIQ", () => {
   assert.ok(acquisitionCommands.length > 0, "expected at least one install command in SKILL.md");
 });
 
+test("the bundled installer does not spawn a shell", () => {
+  const source = fs.readFileSync(path.join(skillDir, "scripts", "install-workiq.mjs"), "utf8");
+  assert.doesNotMatch(source, /\bshell\s*:/);
+  assert.match(source, /npm\.cmd/);
+});
+
 test("the WorkIQ skill does not have the agent install a floating marketplace plugin", () => {
   const pluginCommands = codeSpans(skillText).filter((span) => pluginAcquisition.test(span));
   assert.deepEqual(pluginCommands, []);

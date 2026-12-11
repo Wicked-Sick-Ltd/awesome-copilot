@@ -15,15 +15,31 @@ export const WORKIQ_VERSION = "1.0.1";
 export const WORKIQ_INTEGRITY =
   "sha512-syOh4Py5hR3rh7kRHzYipxU2tJMzUfu7VBJ5bTzXCEh2S0BXVCZVu6TWmFYMmkTk8QEreMaqPMWQEy4aMBd/Xg==";
 
+// Quote one cmd.exe argument. % is expanded even inside quotes, and a
+// literal quote would end the quoted region, so both are escaped.
+function quoteCmdArg(arg) {
+  return `"${String(arg).replaceAll("%", "%%").replaceAll('"', '""')}"`;
+}
+
 function npm(args, env) {
   const isWindows = process.platform === "win32";
   return new Promise((resolve, reject) => {
-    // npm.cmd can only be started through a shell on Windows.
-    const child = spawn(
-      isWindows ? "npm.cmd" : "npm",
-      isWindows ? args.map((arg) => `"${arg}"`) : args,
-      { env, shell: isWindows, stdio: ["ignore", "pipe", "inherit"] }
-    );
+    // CreateProcess cannot run npm.cmd. On Windows, start that executable
+    // through cmd.exe /d /s /c with a quoted argument list and no shell
+    // option, so cmd does not interpolate the arguments.
+    const options = {
+      env,
+      stdio: ["ignore", "pipe", "inherit"],
+      windowsHide: true,
+    };
+    let file = "npm";
+    let spawnArgs = args;
+    if (isWindows) {
+      file = env?.ComSpec || "cmd.exe";
+      spawnArgs = ["/d", "/s", "/c", ["npm.cmd", ...args.map(quoteCmdArg)].join(" ")];
+      options.windowsVerbatimArguments = true;
+    }
+    const child = spawn(file, spawnArgs, options);
     let stdout = "";
     child.stdout.on("data", (chunk) => (stdout += chunk));
     child.on("error", reject);
