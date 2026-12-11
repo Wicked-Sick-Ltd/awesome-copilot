@@ -15,31 +15,45 @@ export const WORKIQ_VERSION = "1.0.1";
 export const WORKIQ_INTEGRITY =
   "sha512-syOh4Py5hR3rh7kRHzYipxU2tJMzUfu7VBJ5bTzXCEh2S0BXVCZVu6TWmFYMmkTk8QEreMaqPMWQEy4aMBd/Xg==";
 
-// Quote one cmd.exe argument. % is expanded even inside quotes, and a
-// literal quote would end the quoted region, so both are escaped.
-function quoteCmdArg(arg) {
-  return `"${String(arg).replaceAll("%", "%%").replaceAll('"', '""')}"`;
+// npm-cli.js for a shell-free Windows spawn. npm_execpath wins when it
+// names a .js file that exists; otherwise use the copy installed next to node.
+export function resolveNpmCliJs({ env = process.env, execPath = process.execPath } = {}) {
+  const fromEnv = env?.npm_execpath;
+  if (typeof fromEnv === "string" && fromEnv.endsWith(".js") && fs.existsSync(fromEnv)) {
+    return fromEnv;
+  }
+  const besideNode = path.join(path.dirname(execPath), "node_modules", "npm", "bin", "npm-cli.js");
+  if (fs.existsSync(besideNode)) return besideNode;
+  throw new Error(
+    "Could not find npm-cli.js. Expected npm_execpath to point to a .js file, or npm-cli.js next to node. Refusing to start a shell."
+  );
+}
+
+export function npmSpawnSpec(args, env = process.env, platform = process.platform) {
+  if (platform === "win32") {
+    return {
+      command: process.execPath,
+      args: [resolveNpmCliJs({ env }), ...args],
+      shell: false,
+    };
+  }
+  return { command: "npm", args, shell: false };
 }
 
 function npm(args, env) {
-  const isWindows = process.platform === "win32";
+  let spec;
+  try {
+    spec = npmSpawnSpec(args, env);
+  } catch (error) {
+    return Promise.reject(error);
+  }
   return new Promise((resolve, reject) => {
-    // CreateProcess cannot run npm.cmd. On Windows, start that executable
-    // through cmd.exe /d /s /c with a quoted argument list and no shell
-    // option, so cmd does not interpolate the arguments.
-    const options = {
+    const child = spawn(spec.command, spec.args, {
       env,
+      shell: false,
       stdio: ["ignore", "pipe", "inherit"],
       windowsHide: true,
-    };
-    let file = "npm";
-    let spawnArgs = args;
-    if (isWindows) {
-      file = env?.ComSpec || "cmd.exe";
-      spawnArgs = ["/d", "/s", "/c", ["npm.cmd", ...args.map(quoteCmdArg)].join(" ")];
-      options.windowsVerbatimArguments = true;
-    }
-    const child = spawn(file, spawnArgs, options);
+    });
     let stdout = "";
     child.stdout.on("data", (chunk) => (stdout += chunk));
     child.on("error", reject);
