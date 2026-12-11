@@ -19,6 +19,7 @@ function npm(args, env) {
   const isWindows = process.platform === "win32";
   return new Promise((resolve, reject) => {
     // npm.cmd can only be started through a shell on Windows.
+    // nosemgrep: javascript.lang.security.audit.spawn-shell-true.spawn-shell-true -- fixed npm.cmd binary, Windows only, args are internal constants and quoted
     const child = spawn(
       isWindows ? "npm.cmd" : "npm",
       isWindows ? args.map((arg) => `"${arg}"`) : args,
