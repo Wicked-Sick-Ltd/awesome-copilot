@@ -1,5 +1,8 @@
 name: Validate Skills CLI Tar Pin
 
+# No branch filter: validate-skills.yml runs only for pull requests to main, and
+# this fork merges into wicked-main. The pin has to fail that pull request too.
+
 on:
   pull_request:
     paths:
