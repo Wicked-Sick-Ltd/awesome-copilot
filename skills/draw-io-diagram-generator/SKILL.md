@@ -44,7 +44,7 @@ correct mxGraph XML structure. All generated files open immediately in the
   ext install hediet.vscode-drawio
   ```
 - **Supported file extensions**: `.drawio`, `.drawio.svg`, `.drawio.png`
-- **Python 3.8+** (optional) — for the validation and shape-insertion scripts in `scripts/`
+- **Python 3.8+** and `defusedxml` (optional) — for the validation and shape-insertion scripts in `scripts/`. Install the dependency before running them: `pip install -r .github/skills/draw-io-diagram-generator/scripts/requirements.txt`
 
 ---
 
@@ -177,8 +177,9 @@ edgeStyle=entityRelationEdgeStyle;html=1;endArrow=ERmany;startArrow=ERone;
 ### Step 6 — Save and Validate
 
 1. **Write the file** to the requested path with `.drawio` extension
-2. **Run the validator** (optional but recommended):
+2. **Run the validator** (optional but recommended). Install `defusedxml` first:
    ```bash
+   pip install -r .github/skills/draw-io-diagram-generator/scripts/requirements.txt
    python .github/skills/draw-io-diagram-generator/scripts/validate-drawio.py <path-to-file.drawio>
    ```
 3. **Tell the user** how to open the file:
@@ -361,8 +362,9 @@ When modifying an existing `.drawio` file:
 4. **Respect the container hierarchy** — children of a swimlane use coordinates relative to their parent
 5. **Verify edges** — after repositioning nodes, confirm edge source/target ids remain valid
 
-Use `scripts/add-shape.py` to safely add a single shape without editing raw XML:
+Use `scripts/add-shape.py` to safely add a single shape without editing raw XML. Install `defusedxml` from `scripts/requirements.txt` first:
 ```bash
+pip install -r .github/skills/draw-io-diagram-generator/scripts/requirements.txt
 python .github/skills/draw-io-diagram-generator/scripts/add-shape.py docs/arch.drawio "New Service" 700 380
 ```
 
@@ -422,8 +424,9 @@ Before delivering any generated `.drawio` file, verify:
 - [ ] XML is well-formed (no unclosed tags, no unescaped `&`, `<`, `>` in attribute values)
 - [ ] A title label cell exists at the top of each page
 
-Run the automated validator:
+Run the automated validator after installing `defusedxml`:
 ```bash
+pip install -r .github/skills/draw-io-diagram-generator/scripts/requirements.txt
 python .github/skills/draw-io-diagram-generator/scripts/validate-drawio.py <file.drawio>
 ```
 
@@ -457,6 +460,7 @@ All companion files are in `.github/skills/draw-io-diagram-generator/`:
 | `assets/templates/sequence.drawio` | 3-actor sequence diagram template |
 | `assets/templates/er-diagram.drawio` | 3-table ER diagram with crow's foot relationships |
 | `assets/templates/uml-class.drawio` | Interface + 2 classes + enum with relationship arrows |
+| `scripts/requirements.txt` | Install with `pip install -r scripts/requirements.txt` before the Python scripts (`defusedxml`) |
 | `scripts/validate-drawio.py` | Python script to validate XML structure of any .drawio file |
 | `scripts/add-shape.py` | Python CLI to add a new shape to an existing diagram |
 | `scripts/README.md` | How to use the scripts with examples |

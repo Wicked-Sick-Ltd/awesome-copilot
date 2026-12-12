@@ -7,6 +7,7 @@ import { after, test } from "node:test";
 import {
   formatQualityGateLog,
   runCanvasStructureGate,
+  runCommand,
   runRefShaConsistencyGate,
   runVersionMatchGate,
 } from "./external-plugin-quality-gates.mjs";
@@ -43,6 +44,18 @@ function commitAll(repoDir, message) {
   runGit(repoDir, "commit", "-m", message, "--quiet");
   return runGit(repoDir, "rev-parse", "HEAD");
 }
+
+test("runCommand executes fixed binaries with an argument array and refuses other programs", () => {
+  const version = runCommand("git", ["--version"]);
+  assert.equal(version.exitCode, 0);
+  assert.match(version.stdout, /^git version /);
+
+  const marker = path.join(os.tmpdir(), `quality-gates-refused-${process.pid}`);
+  const refused = runCommand("touch", [marker]);
+  assert.equal(refused.exitCode, 1);
+  assert.match(refused.error, /Refusing unexpected command: touch/);
+  assert.equal(fs.existsSync(marker), false);
+});
 
 test("formatQualityGateLog preserves full vally output for artifacts", () => {
   const fullVallyOutput = `lint failure\n${"x".repeat(13000)}`;

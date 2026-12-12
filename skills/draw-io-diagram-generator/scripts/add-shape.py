@@ -19,6 +19,8 @@ import hashlib
 import sys
 import time
 import xml.etree.ElementTree as ET
+from defusedxml.ElementTree import parse as parse_xml
+from defusedxml.common import DefusedXmlException
 from pathlib import Path
 
 
@@ -73,8 +75,8 @@ def add_shape(
     ET.register_namespace("", "")
 
     try:
-        tree = ET.parse(path)
-    except ET.ParseError as exc:
+        tree = parse_xml(path)
+    except (ET.ParseError, DefusedXmlException) as exc:
         print(f"ERROR: XML parse error in '{path}': {exc}")
         return 1
 
