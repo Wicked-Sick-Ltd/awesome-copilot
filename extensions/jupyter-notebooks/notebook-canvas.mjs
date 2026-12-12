@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { CanvasError, createCanvas, joinSession } from "@github/copilot-sdk/extension";
+import { runtimeCommands, sandboxUnavailableExitCode, spawnPythonRunner } from "./python-runner.mjs";
 
 const extensionRoot = path.dirname(fileURLToPath(import.meta.url));
 const servers = new Map();
@@ -639,342 +640,14 @@ function outputFromRun(result) {
     return outputs;
 }
 
-const pythonRunner = String.raw`
-import ast
-import base64
-import contextlib
-import io
-import json
-import os
-import pathlib
-import sys
-import traceback
-try:
-    import resource
-except ImportError:
-    resource = None
-
-payload = json.load(sys.stdin)
-namespace = {}
-results = []
-MAX_CAPTURE = 250_000
-WORKSPACE = pathlib.Path.cwd().resolve()
-if resource is not None:
-    try:
-        resource.setrlimit(resource.RLIMIT_CPU, (25, 30))
-        resource.setrlimit(resource.RLIMIT_FSIZE, (10 * 1024 * 1024, 10 * 1024 * 1024))
-        resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
-    except (AttributeError, OSError, ValueError):
-        pass
-
-# Audit events are not emitted by the C helpers that actually create processes
-# (_posixsubprocess.fork_exec, _winapi.CreateProcess), so process creation is
-# blocked by the operating system before any cell runs. Cells never run unlocked.
-def lock_linux_process_creation(ctypes):
-    import platform
-    import struct
-    machine = platform.machine().lower()
-    if machine in {"x86_64", "amd64"}:
-        arch = 0xC000003E
-        clone_nr = 56
-        denied = [57, 58, 59, 322, 101, 310, 311]
-        x32_bit = 0x40000000
-    elif machine in {"aarch64", "arm64"}:
-        arch = 0xC00000B7
-        clone_nr = 220
-        denied = [221, 281, 117, 270, 271]
-        x32_bit = None
-    else:
-        raise OSError(f"unsupported architecture {machine}")
-    clone3_nr = 435
-    ld_abs, jeq, jge, jset, ret = 0x20, 0x15, 0x35, 0x45, 0x06
-    allow, kill = 0x7FFF0000, 0x80000000
-    eperm, enosys = 0x00050000 | 1, 0x00050000 | 38
-    clone_thread = 0x00010000
-    program = [
-        (ld_abs, 0, 0, 4),
-        (jeq, 1, 0, arch),
-        (ret, 0, 0, kill),
-        (ld_abs, 0, 0, 0),
-    ]
-    if x32_bit is not None:
-        program += [(jge, 0, 1, x32_bit), (ret, 0, 0, eperm)]
-    for nr in denied:
-        program += [(jeq, 0, 1, nr), (ret, 0, 0, eperm)]
-    program += [(jeq, 0, 1, clone3_nr), (ret, 0, 0, enosys)]
-    program += [
-        (jeq, 0, 4, clone_nr),
-        (ld_abs, 0, 0, 16),
-        (jset, 0, 1, clone_thread),
-        (ret, 0, 0, allow),
-        (ret, 0, 0, eperm),
-        (ret, 0, 0, allow),
-    ]
-    raw = b"".join(struct.pack("=HBBI", *instruction) for instruction in program)
-    filters = ctypes.create_string_buffer(raw, len(raw))
-
-    class SockFprog(ctypes.Structure):
-        _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
-
-    fprog = SockFprog(len(program), ctypes.cast(filters, ctypes.c_void_p))
-    libc = ctypes.CDLL(None, use_errno=True)
-    prctl = libc.prctl
-    prctl.restype = ctypes.c_int
-    prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
-    if prctl(38, 1, None, 0, 0) != 0:
-        raise OSError(ctypes.get_errno(), "PR_SET_NO_NEW_PRIVS failed")
-    if prctl(22, 2, ctypes.addressof(fprog), 0, 0) != 0:
-        raise OSError(ctypes.get_errno(), "PR_SET_SECCOMP failed")
-
-def lock_windows_process_creation(ctypes):
-    from ctypes import wintypes
-
-    class BasicLimits(ctypes.Structure):
-        _fields_ = [
-            ("PerProcessUserTimeLimit", ctypes.c_int64),
-            ("PerJobUserTimeLimit", ctypes.c_int64),
-            ("LimitFlags", wintypes.DWORD),
-            ("MinimumWorkingSetSize", ctypes.c_size_t),
-            ("MaximumWorkingSetSize", ctypes.c_size_t),
-            ("ActiveProcessLimit", wintypes.DWORD),
-            ("Affinity", ctypes.c_size_t),
-            ("PriorityClass", wintypes.DWORD),
-            ("SchedulingClass", wintypes.DWORD),
-        ]
-
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
-    kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
-    kernel32.SetInformationJobObject.restype = wintypes.BOOL
-    kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
-    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
-    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel32.CloseHandle.restype = wintypes.BOOL
-    job = kernel32.CreateJobObjectW(None, None)
-    if not job:
-        raise OSError(ctypes.get_last_error(), "CreateJobObjectW failed")
-    try:
-        limits = BasicLimits()
-        limits.LimitFlags = 0x00000008
-        limits.ActiveProcessLimit = 1
-        if not kernel32.SetInformationJobObject(job, 2, ctypes.byref(limits), ctypes.sizeof(limits)):
-            raise OSError(ctypes.get_last_error(), "SetInformationJobObject failed")
-        if not kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess()):
-            raise OSError(ctypes.get_last_error(), "AssignProcessToJobObject failed")
-    except Exception:
-        kernel32.CloseHandle(job)
-        raise
-    # The job is unnamed, so it cannot be reopened. Closing the last handle
-    # leaves the active-process limit in force and gives the cell nothing to
-    # pass to SetInformationJobObject.
-    if not kernel32.CloseHandle(job):
-        raise OSError(ctypes.get_last_error(), "CloseHandle failed")
-    return None
-
-def lock_macos_process_creation(ctypes):
-    libsystem = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
-    sandbox_init = libsystem.sandbox_init
-    sandbox_init.restype = ctypes.c_int
-    sandbox_init.argtypes = [ctypes.c_char_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_char_p)]
-    error = ctypes.c_char_p()
-    profile = b"(version 1)(allow default)(deny process-fork)(deny process-exec*)"
-    if sandbox_init(profile, 0, ctypes.byref(error)) != 0:
-        detail = error.value.decode("utf-8", "replace") if error.value else "sandbox_init failed"
-        raise OSError(detail)
-
-def lock_process_creation():
-    import ctypes
-    if sys.platform.startswith("linux"):
-        return lock_linux_process_creation(ctypes)
-    if sys.platform == "win32":
-        return lock_windows_process_creation(ctypes)
-    if sys.platform == "darwin":
-        return lock_macos_process_creation(ctypes)
-    raise OSError(f"unsupported platform {sys.platform}")
-
-try:
-    lock_process_creation()
-except Exception as exc:
-    sys.stderr.write(f"Notebook execution is unavailable because process creation could not be blocked: {exc}\n")
-    sys.exit(3)
-
-READ_ROOTS = [WORKSPACE]
-NATIVE_ROOTS = []
-for entry in [sys.base_prefix, sys.prefix, *sys.path]:
-    if entry:
-        try:
-            resolved_entry = pathlib.Path(entry).resolve()
-        except (OSError, TypeError):
-            continue
-        READ_ROOTS.append(resolved_entry)
-        if resolved_entry != WORKSPACE:
-            NATIVE_ROOTS.append(resolved_entry)
-
-class LimitedBuffer(io.StringIO):
-    def __init__(self, limit):
-        super().__init__()
-        self.limit = limit
-        self.written = 0
-        self.truncated = False
-
-    def write(self, value):
-        value = str(value)
-        remaining = self.limit - self.written
-        if remaining <= 0:
-            self.truncated = True
-            return len(value)
-        chunk = value[:remaining]
-        self.written += len(chunk)
-        if len(chunk) < len(value):
-            self.truncated = True
-        super().write(chunk)
-        return len(value)
-
-    def value(self):
-        suffix = "\n[output truncated]" if self.truncated else ""
-        return self.getvalue() + suffix
-
-def resolve_path(value):
-    if isinstance(value, int):
-        return None
-    try:
-        return pathlib.Path(value).resolve()
-    except (OSError, TypeError, ValueError):
-        raise PermissionError("Unable to resolve filesystem path")
-
-def under(path_value, roots):
-    if path_value is None:
-        return True
-    return any(path_value == root or root in path_value.parents for root in roots)
-
-def audit(event, args):
-    if event.startswith(("socket.", "subprocess.", "ctypes.", "pty.")) or event in {
-        "os.system", "os.exec", "os.posix_spawn", "os.spawn", "os.fork", "os.forkpty"
-    }:
-        raise PermissionError(f"{event} is disabled in notebook execution")
-    if event == "import":
-        filename = args[1] if len(args) > 1 else None
-        if filename:
-            try:
-                resolved = pathlib.Path(filename).resolve()
-            except (OSError, TypeError, ValueError):
-                raise PermissionError("Loading native extension modules is disabled in notebook execution")
-            if not under(resolved, NATIVE_ROOTS):
-                raise PermissionError("Loading native extension modules outside the interpreter is disabled in notebook execution")
-    if event == "open":
-        target = resolve_path(args[0])
-        mode = str(args[1]) if len(args) > 1 else "r"
-        write_mode = any(flag in mode for flag in ("w", "a", "x", "+"))
-        roots = [WORKSPACE] if write_mode else READ_ROOTS
-        if not under(target, roots):
-            raise PermissionError("Filesystem access outside the isolated workspace is disabled")
-    if event in {"os.listdir", "os.scandir", "os.chdir"} and args:
-        if not under(resolve_path(args[0]), READ_ROOTS):
-            raise PermissionError("Directory access outside the isolated workspace is disabled")
-    if event in {
-        "os.remove", "os.rmdir", "os.mkdir", "os.chmod", "os.chown", "os.truncate",
-        "os.link", "os.symlink"
-    } and args:
-        if not under(resolve_path(args[0]), [WORKSPACE]):
-            raise PermissionError("Filesystem changes outside the isolated workspace are disabled")
-    if event in {"os.rename", "os.replace"}:
-        if any(not under(resolve_path(value), [WORKSPACE]) for value in args[:2]):
-            raise PermissionError("Filesystem changes outside the isolated workspace are disabled")
-
-sys.addaudithook(audit)
-
-def rich_repr(value):
-    data = {}
-    if value is None:
-        return data
-    try:
-        html_method = getattr(value, "_repr_html_", None)
-        if callable(html_method):
-            html = html_method()
-            if html:
-                data["text/html"] = str(html)[:MAX_CAPTURE]
-    except Exception:
-        pass
-    try:
-        png_method = getattr(value, "_repr_png_", None)
-        if callable(png_method):
-            png = png_method()
-            if png:
-                if isinstance(png, tuple):
-                    png = png[0]
-                data["image/png"] = base64.b64encode(png).decode("ascii")
-    except Exception:
-        pass
-    rendered = repr(value)
-    data["text/plain"] = rendered[:MAX_CAPTURE]
-    if len(rendered) > MAX_CAPTURE:
-        data["text/plain"] += "\n[result truncated]"
-    return data
-
-def capture_figures():
-    displays = []
-    pyplot = sys.modules.get("matplotlib.pyplot")
-    if pyplot is None:
-        return displays
-    for number in pyplot.get_fignums():
-        buffer = io.BytesIO()
-        pyplot.figure(number).savefig(buffer, format="png", bbox_inches="tight")
-        displays.append({"image/png": base64.b64encode(buffer.getvalue()).decode("ascii")})
-        buffer.close()
-    pyplot.close("all")
-    return displays
-
-def run_cell(cell, index):
-    stdout = LimitedBuffer(MAX_CAPTURE)
-    stderr = LimitedBuffer(MAX_CAPTURE)
-    result_data = {}
-    displays = []
-    error = None
-    code = cell.get("code") or ""
-    try:
-        tree = ast.parse(code, filename=f"<cell {index + 1}>", mode="exec")
-        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-            if tree.body and isinstance(tree.body[-1], ast.Expr):
-                last_expr = ast.Expression(tree.body[-1].value)
-                tree.body = tree.body[:-1]
-                ast.fix_missing_locations(tree)
-                ast.fix_missing_locations(last_expr)
-                if tree.body:
-                    exec(compile(tree, f"<cell {index + 1}>", "exec"), namespace, namespace)
-                value = eval(compile(last_expr, f"<cell {index + 1}>", "eval"), namespace, namespace)
-                result_data = rich_repr(value)
-            else:
-                exec(compile(tree, f"<cell {index + 1}>", "exec"), namespace, namespace)
-            displays = capture_figures()
-    except Exception as exc:
-        error = {
-            "ename": exc.__class__.__name__,
-            "evalue": str(exc),
-            "traceback": traceback.format_exc().splitlines(),
-        }
-    return {
-        "id": cell.get("id"),
-        "stdout": stdout.value(),
-        "stderr": stderr.value(),
-        "resultData": result_data,
-        "displays": displays,
-        "error": error,
-    }
-
-for index, cell in enumerate(payload.get("cells", [])):
-    results.append(run_cell(cell, index))
-    if results[-1]["error"] is not None and payload.get("stopOnError", True):
-        break
-
-print(json.dumps({"results": results}))
-`;
-
 async function runPython(payload, notebookId, preferredRuntime) {
     const executionDir = await mkdtemp(path.join(tmpdir(), "copilot-notebook-"));
     const errors = [];
-    const commands = preferredRuntime ? [preferredRuntime] : ["python3", "python"];
+    const commands = runtimeCommands(preferredRuntime);
+    if (!commands) {
+        await rm(executionDir, { recursive: true, force: true });
+        throw new CanvasError("runtime_unavailable", "The selected Python runtime is unavailable.");
+    }
     try {
         for (const command of commands) {
             try {
@@ -1010,19 +683,7 @@ function terminateProcessTree(child, detached, signal) {
 function runPythonCommand(command, payload, notebookId, executionDir) {
     return new Promise((resolve, reject) => {
         const detached = process.platform !== "win32";
-        const child = spawn(command, ["-I", "-c", pythonRunner], {
-            cwd: executionDir,
-            detached,
-            env: {
-                HOME: executionDir,
-                LANG: "C.UTF-8",
-                PATH: process.env.PATH ?? "/usr/bin:/bin",
-                PYTHONIOENCODING: "utf-8",
-                PYTHONUNBUFFERED: "1",
-                TMPDIR: executionDir,
-            },
-            stdio: ["pipe", "pipe", "pipe"],
-        });
+        const child = spawnPythonRunner(command, executionDir, detached);
         let stdout = "";
         let stderr = "";
         let settled = false;
@@ -1077,6 +738,10 @@ function runPythonCommand(command, payload, notebookId, executionDir) {
         });
         child.on("close", (code) => {
             if (settled) {
+                return;
+            }
+            if (code === sandboxUnavailableExitCode) {
+                finish(() => reject(new CanvasError("sandbox_unavailable", stderr.trim())));
                 return;
             }
             if (code !== 0) {
