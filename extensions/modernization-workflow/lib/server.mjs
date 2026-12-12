@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
-import { getWorkflowState } from "./state.mjs";
+import { getWorkflowState, WorkflowInputError } from "./state.mjs";
 import { renderHtml } from "./renderer.mjs";
 
 function sendJson(res, status, value) {
@@ -16,10 +16,14 @@ async function readJson(req) {
     let size = 0;
     for await (const chunk of req) {
         size += chunk.length;
-        if (size > 64 * 1024) throw new Error("Request body is too large.");
+        if (size > 64 * 1024) throw new WorkflowInputError("Request body is too large.");
         chunks.push(chunk);
     }
-    return chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {};
+    try {
+        return chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {};
+    } catch {
+        throw new WorkflowInputError("Request body is not valid JSON.");
+    }
 }
 
 export async function pushState(rec, state) {
@@ -86,7 +90,8 @@ export async function createInstanceServer(options) {
                 res.destroy();
                 return;
             }
-            sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) });
+            sendJson(res, 400, { error: error instanceof WorkflowInputError
+                ? error.message : "Workflow request could not be completed." });
         }
     });
 
