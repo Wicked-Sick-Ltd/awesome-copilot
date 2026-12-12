@@ -182,6 +182,73 @@ test("the WorkIQ skill still tells the agent how to get WorkIQ", () => {
   assert.ok(acquisitionCommands.length > 0, "expected at least one install command in SKILL.md");
 });
 
+test("the bundled installer does not spawn a shell", () => {
+  const source = fs.readFileSync(path.join(skillDir, "scripts", "install-workiq.mjs"), "utf8");
+  assert.match(source, /shell:\s*false/);
+  assert.doesNotMatch(source, /shell:\s*(true|isWindows)/);
+  assert.doesNotMatch(source, /cmd\.exe|ComSpec|npm\.cmd|quoteCmdArg/);
+  assert.match(
+    source,
+    /nosemgrep:\s*javascript\.lang\.security\.audit\.spawn-shell-true\.spawn-shell-true/
+  );
+});
+
+test("Windows npm resolution runs npm-cli.js and keeps a % in the path", async () => {
+  const { npmSpawnSpec, resolveNpmCliJs } = await import(
+    pathToFileURL(path.join(skillDir, "scripts", "install-workiq.mjs")).href
+  );
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "workiq-pct-"));
+  try {
+    const percentDir = path.join(root, "100%TEMP%");
+    fs.mkdirSync(percentDir, { recursive: true });
+    const cli = path.join(percentDir, "npm-cli.js");
+    fs.writeFileSync(
+      cli,
+      "process.stdout.write(JSON.stringify({ file: process.argv[1], args: process.argv.slice(2) }));\n"
+    );
+
+    const resolved = resolveNpmCliJs({
+      env: { npm_execpath: cli },
+      execPath: path.join(root, "missing-node", "node.exe"),
+    });
+    assert.equal(resolved, cli);
+
+    const spec = npmSpawnSpec(["pack", "pkg%name", cli], { npm_execpath: cli }, "win32");
+    assert.equal(spec.shell, false);
+    assert.equal(spec.command, process.execPath);
+    assert.equal(spec.args[0], cli);
+    assert.equal(spec.args.at(-1), cli);
+
+    const result = await run(spec.command, spec.args, { shell: false });
+    assert.equal(result.code, 0, result.stderr);
+    const parsed = JSON.parse(result.stdout);
+    assert.equal(parsed.file, cli);
+    assert.deepEqual(parsed.args, ["pack", "pkg%name", cli]);
+    assert.match(parsed.file, /100%TEMP%/);
+
+    const nodeDir = path.join(root, "node-install");
+    const beside = path.join(nodeDir, "node_modules", "npm", "bin", "npm-cli.js");
+    fs.mkdirSync(path.dirname(beside), { recursive: true });
+    fs.writeFileSync(beside, "process.stdout.write('beside');\n");
+    const cmd = path.join(percentDir, "npm.cmd");
+    fs.writeFileSync(cmd, "@echo off\r\n");
+    assert.equal(
+      resolveNpmCliJs({ env: { npm_execpath: cmd }, execPath: path.join(nodeDir, "node.exe") }),
+      beside
+    );
+    assert.equal(
+      resolveNpmCliJs({ env: {}, execPath: path.join(nodeDir, "node.exe") }),
+      beside
+    );
+    assert.throws(
+      () => resolveNpmCliJs({ env: {}, execPath: path.join(root, "no-node", "node.exe") }),
+      /npm-cli\.js/
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("the WorkIQ skill does not have the agent install a floating marketplace plugin", () => {
   const pluginCommands = codeSpans(skillText).filter((span) => pluginAcquisition.test(span));
   assert.deepEqual(pluginCommands, []);

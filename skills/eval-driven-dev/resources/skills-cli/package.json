@@ -2,7 +2,13 @@
   "name": "eval-driven-dev-skills-cli",
   "private": true,
   "description": "Pinned skills CLI used by ../setup.sh. Install only with `npm ci --ignore-scripts` so package-lock.json integrity is enforced.",
+  "engines": {
+    "node": ">=22"
+  },
   "dependencies": {
     "skills": "1.8.1"
+  },
+  "overrides": {
+    "tar": "8.1.7"
   }
 }
