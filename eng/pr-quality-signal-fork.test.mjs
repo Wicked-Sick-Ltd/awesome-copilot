@@ -32,6 +32,12 @@ test("PR quality signal stays upstream-only in this fork", () => {
       `${name} must skip unless the runtime repository is github/awesome-copilot`
     );
   }
+  // The agent job's if replaces success(). Keep the compiler's credit guard and
+  // the repository guard together, or this fork can still check out the PR.
+  assert.match(
+    String(jobs.agent.if),
+    /\(needs\.activation\.outputs\.daily_ai_credits_exceeded != 'true'\) && \(github\.repository == 'github\/awesome-copilot'\)/
+  );
 
   // These jobs replace the implicit success() check. They must still stop
   // when the agent job is skipped, which is what the repository guard does here.
