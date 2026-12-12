@@ -1,0 +1,30 @@
+name: Validate Skills CLI Tar Pin
+
+on:
+  pull_request:
+    paths:
+      - "skills/eval-driven-dev/resources/skills-cli/package.json"
+      - "skills/eval-driven-dev/resources/skills-cli/package-lock.json"
+      - "eng/eval-driven-dev-skills-cli-tar.test.mjs"
+      - ".github/workflows/validate-skills-cli-tar.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  validate-skills-cli-tar:
+    name: validate-skills-cli-tar
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      - name: Test skills CLI tar pin
+        run: node --test eng/eval-driven-dev-skills-cli-tar.test.mjs

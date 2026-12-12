@@ -10,6 +10,7 @@ on:
       - "eng/webmcpify-skill.test.mjs"
       - "eng/aspire-skill-install.test.mjs"
       - "eng/microsoft-learn-cross-spawn.test.mjs"
+      - "eng/eval-driven-dev-skills-cli-tar.test.mjs"
       - ".github/workflows/validate-skills.yml"
 
 permissions:
@@ -45,3 +46,6 @@ jobs:
 
       - name: Check Microsoft skill cross-spawn pin
         run: node --test eng/microsoft-learn-cross-spawn.test.mjs
+
+      - name: Check skills CLI tar pin
+        run: node --test eng/eval-driven-dev-skills-cli-tar.test.mjs

@@ -118,6 +118,13 @@ test("selectApplicableChecks honors paths and base branch", () => {
   const otherBase = ids([file("skills/foo/SKILL.md")], "staged");
   assert.ok(!otherBase.includes("skill-validation"));
   assert.ok(otherBase.includes("contributor-reputation"));
+
+  const tarPin = ids(
+    [file("skills/eval-driven-dev/resources/skills-cli/package-lock.json")],
+    "wicked-main"
+  );
+  assert.ok(tarPin.includes("skills-cli-tar"));
+  assert.ok(!tarPin.includes("skill-validation"));
 });
 
 // --- risk tiers ---------------------------------------------------------------
