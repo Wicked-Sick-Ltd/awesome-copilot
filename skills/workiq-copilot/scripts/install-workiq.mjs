@@ -48,6 +48,7 @@ function npm(args, env) {
     return Promise.reject(error);
   }
   return new Promise((resolve, reject) => {
+    // nosemgrep: javascript.lang.security.audit.spawn-shell-true.spawn-shell-true -- shell is false; Windows runs node plus npm-cli.js and never a shell (Semgrep 1138900143)
     const child = spawn(spec.command, spec.args, {
       env,
       shell: false,

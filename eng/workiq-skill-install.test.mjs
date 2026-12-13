@@ -187,6 +187,10 @@ test("the bundled installer does not spawn a shell", () => {
   assert.match(source, /shell:\s*false/);
   assert.doesNotMatch(source, /shell:\s*(true|isWindows)/);
   assert.doesNotMatch(source, /cmd\.exe|ComSpec|npm\.cmd|quoteCmdArg/);
+  assert.match(
+    source,
+    /nosemgrep:\s*javascript\.lang\.security\.audit\.spawn-shell-true\.spawn-shell-true/
+  );
 });
 
 test("Windows npm resolution runs npm-cli.js and keeps a % in the path", async () => {
