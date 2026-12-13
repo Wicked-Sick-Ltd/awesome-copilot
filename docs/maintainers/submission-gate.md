@@ -46,7 +46,7 @@ The writer revalidates the PR head, base branch, reviews, and risk-raising label
 | Risk scan | `pr-risk-scan.yml` | resource directories | completion only |
 | Contributor reputation | `contributor-check.yml` | every PR | completion only |
 | Duplicate resource scan | `pr-duplicate-check.lock.yml` | every PR | advisory |
-| PR quality signal | `pr-quality-signal.lock.yml` | every PR | advisory |
+| PR quality signal | `pr-quality-signal.lock.yml` | upstream `github/awesome-copilot` only | advisory |
 | Canvas/plugin smoke test | any job named `canvas-smoke-test` | `extensions/**`, `plugins/**` | yes, if it reports |
 
 Notes on the rows above:
@@ -82,7 +82,7 @@ A failed run is classified by its first failing step:
 
 We reviewed recent runs of the agentic advisory workflows on `github/awesome-copilot` while building the gate:
 
-- **PR Quality Signal** (`pr-quality-signal.lock.yml`): 4 of the last 30 runs failed and 24 were skipped (fork PRs; the workflow does not opt into forks). Every failure was in the `agent` job, with `awf-reflect: models fetch returned 401`. The compiled lock authenticates Copilot inference with `secrets.COPILOT_GITHUB_TOKEN` (a PAT), which fails when that secret is missing, expired, or unlicensed. The fix is the same as `pr-duplicate-check`: add `copilot-requests: write` to the workflow permissions and recompile with gh-aw v0.88.8, the version the locks use. That recompile is a maintainer follow-up.
+- **PR Quality Signal** (`pr-quality-signal.lock.yml`): this fork compiles `if: github.repository == 'github/awesome-copilot'` (and the same guard on the agent job) so the workflow does not run here. gh-aw refuses pull-request checkout when the runtime repository is a fork, and that refusal failed every pull request with `ERR_PERMISSION`. On `github/awesome-copilot`, 4 of the last 30 runs failed and 24 were skipped (fork PRs; the workflow does not opt into forks). Every failure was in the `agent` job, with `awf-reflect: models fetch returned 401`. The compiled lock authenticates Copilot inference with `secrets.COPILOT_GITHUB_TOKEN` (a PAT), which fails when that secret is missing, expired, or unlicensed. The fix is the same as `pr-duplicate-check`: add `copilot-requests: write` to the workflow permissions and recompile with gh-aw v0.88.8, the version the locks use. That recompile is a maintainer follow-up.
 - **PR Duplicate Check** (`pr-duplicate-check.lock.yml`): 27 of 30 runs succeeded. It already uses `copilot-requests: write` with the Actions token. The 2 failures were intermittent inference 401s.
 
 Both workflows only post advisory comments, so the gate lists them as `required: false` with `failure_kind: infrastructure`. They never hold the gate: while they run, the comment shows them as pending (advisory), and the gate doesn't wait for them. Their failures never block a PR either; the comment shows a ⚠️ warning instead.

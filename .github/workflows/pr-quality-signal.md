@@ -4,6 +4,15 @@ description: 'Advisory review for PR quality signals: repo fit, AI disclosure, d
 on:
   pull_request:
     types: [opened, reopened, synchronize, edited]
+# This fork is not github/awesome-copilot. gh-aw refuses to check out a pull
+# request when the runtime repository is a fork (ERR_PERMISSION), which fails
+# every pull request here. Keep the advisory review upstream-only.
+# The agent job replaces the implicit success() check, so the repository guard
+# has to be on that job as well as the workflow if.
+if: github.repository == 'github/awesome-copilot'
+jobs:
+  agent:
+    if: github.repository == 'github/awesome-copilot'
 permissions:
   contents: read
   pull-requests: read
