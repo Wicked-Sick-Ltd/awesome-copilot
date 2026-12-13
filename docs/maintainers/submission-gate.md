@@ -40,6 +40,7 @@ The writer revalidates the PR head, base branch, reviews, and risk-raising label
 | Canvas extension validation | `validate-canvas-extensions.yml` | `extensions/**` | yes |
 | Plugin structure | `check-plugin-structure.yml` | `plugins/**` | yes |
 | Skill validation | `validate-skills.yml` (new, runs `npm run skill:validate`) | `skills/**` | yes |
+| Skills CLI tar pin | `validate-skills-cli-tar.yml` | skills CLI lockfile and its tar test, any base branch | yes |
 | Skill lint (vally) | `skill-check.yml` | skills and agents | completion only |
 | Submission gate tests | `validate-submission-gate.yml` | gate config, workflows | yes |
 | Agentic workflow validation | `validate-agentic-workflows-pr.yml` | `workflows/**` | yes |

@@ -134,10 +134,23 @@ checks:
       - "eng/webmcpify-skill.test.mjs"
       - "eng/aspire-skill-install.test.mjs"
       - "eng/microsoft-learn-cross-spawn.test.mjs"
+      - "eng/eval-driven-dev-skills-cli-tar.test.mjs"
       - ".github/workflows/validate-skills.yml"
     required: true
-    contribution_steps: ["^Validate skills$"]
+    contribution_steps: ["^Validate skills$", "^Check skills CLI tar pin$"]
     hint: Run `npm run skill:validate` locally and fix the reported errors.
+
+  - id: skills-cli-tar
+    title: Skills CLI tar pin
+    workflow: validate-skills-cli-tar.yml
+    paths:
+      - "skills/eval-driven-dev/resources/skills-cli/package.json"
+      - "skills/eval-driven-dev/resources/skills-cli/package-lock.json"
+      - "eng/eval-driven-dev-skills-cli-tar.test.mjs"
+      - ".github/workflows/validate-skills-cli-tar.yml"
+    required: true
+    contribution_steps: ["^Test skills CLI tar pin$"]
+    hint: Run `node --test eng/eval-driven-dev-skills-cli-tar.test.mjs`.
 
   - id: skill-lint
     title: Skill lint (vally)
