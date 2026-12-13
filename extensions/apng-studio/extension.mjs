@@ -119,7 +119,7 @@ async function loadProject(id) {
             // empty project, or the next save would overwrite real data and leave
             // the frame files orphaned.
             if (!err || err.code !== "ENOENT") {
-                throw new CanvasError("project_unreadable", `Could not read project "${pid}": ${err?.message || err}`);
+                throw new CanvasError("project_unreadable", `Could not read project "${pid}".`);
             }
         }
         if (!meta || typeof meta !== "object") {
@@ -735,7 +735,7 @@ async function handleRequest(entry, req, res) {
                 return send(res, 200, "application/json", JSON.stringify(info));
             } catch (err) {
                 const status = err instanceof CanvasError ? 400 : 500;
-                return send(res, status, "text/plain", err.message || "Could not start sharing.");
+                return send(res, status, "text/plain", err instanceof CanvasError ? err.message : "Could not start sharing.");
             }
         }
         if (method === "POST" && path === "/share/stop") {
@@ -756,7 +756,7 @@ async function handleRequest(entry, req, res) {
         // CanvasError is a user-facing validation error (bad frame, size
         // mismatch, nothing to export), not a server fault.
         if (err instanceof CanvasError) return send(res, 400, "text/plain", err.message);
-        return send(res, 500, "text/plain", String(err && err.message ? err.message : err));
+        return send(res, 500, "text/plain", "APNG request could not be completed.");
     }
 }
 
@@ -892,7 +892,7 @@ async function shareRequest(req, res) {
         return send(res, 404, "text/plain", "not found");
     } catch (err) {
         if (err instanceof HttpError) return send(res, err.status, "text/plain", err.message);
-        return send(res, 500, "text/plain", String(err && err.message ? err.message : err));
+        return send(res, 500, "text/plain", "APNG request could not be completed.");
     }
 }
 

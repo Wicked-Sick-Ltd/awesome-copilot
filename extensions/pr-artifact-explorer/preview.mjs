@@ -204,7 +204,7 @@ async function servePreviewRequest(
         "X-Content-Type-Options": "nosniff",
       });
     }
-    res.end(error instanceof Error ? error.message : String(error));
+    res.end("Preview file could not be loaded.");
   }
 }
 

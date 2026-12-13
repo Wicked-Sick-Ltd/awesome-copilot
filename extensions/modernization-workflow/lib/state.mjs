@@ -1,6 +1,8 @@
 import { access, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
+export class WorkflowInputError extends Error {}
+
 const DEFAULT_STATE = {
     version: 1,
     language: "auto",
@@ -22,7 +24,7 @@ function statePath(workspace, stateId) {
 
 function cleanStateId(value) {
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(value)) {
-        throw new Error("Invalid workflow state identifier.");
+        throw new WorkflowInputError("Invalid workflow state identifier.");
     }
     return value;
 }
@@ -194,24 +196,24 @@ export async function configureWorkflow(workspace, stateId, input) {
         if (input[key] !== undefined) next[key] = String(input[key]).trim();
     }
     if (!["auto", "dotnet", "java", "cpp"].includes(next.language)) {
-        throw new Error("Language must be auto, dotnet, java, or cpp.");
+        throw new WorkflowInputError("Language must be auto, dotnet, java, or cpp.");
     }
     if (!["local", "cloud"].includes(next.delegate)) {
-        throw new Error("Execution must be local or cloud.");
+        throw new WorkflowInputError("Execution must be local or cloud.");
     }
     if (!next.source || !next.goal) {
-        throw new Error("Source and modernization goal are required.");
+        throw new WorkflowInputError("Source and modernization goal are required.");
     }
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(next.planName)) {
-        throw new Error("Plan name must contain only letters, numbers, dots, underscores, and hyphens.");
+        throw new WorkflowInputError("Plan name must contain only letters, numbers, dots, underscores, and hyphens.");
     }
     await saveState(workspace, stateId, next);
     return getWorkflowState(workspace, stateId);
 }
 
 export async function setStepStatus(workspace, stateId, step, status) {
-    if (!["assess", "plan", "execute"].includes(step)) throw new Error("Unknown workflow step.");
-    if (!["pending", "active", "complete", "blocked"].includes(status)) throw new Error("Unknown step status.");
+    if (!["assess", "plan", "execute"].includes(step)) throw new WorkflowInputError("Unknown workflow step.");
+    if (!["pending", "active", "complete", "blocked"].includes(status)) throw new WorkflowInputError("Unknown step status.");
     const current = await loadState(workspace, stateId);
     current.steps[step] = { status, updatedAt: new Date().toISOString() };
     await saveState(workspace, stateId, current);

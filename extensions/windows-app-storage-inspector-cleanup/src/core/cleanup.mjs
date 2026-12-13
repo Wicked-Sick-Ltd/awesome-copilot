@@ -1,3 +1,4 @@
+import { clientErrorMessage } from "./client-errors.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, readdir, realpath } from "node:fs/promises";
 import path from "node:path";
@@ -473,7 +474,7 @@ export async function createCleanupPreview({
                 id: candidate.id,
                 path: candidate.path,
                 code: error.code ?? "cleanup_validation_failed",
-                message: error.message,
+                message: clientErrorMessage(error),
             });
         }
         onProgress?.({
@@ -541,7 +542,7 @@ export async function executeCleanupPreview({
                 path: entry.path,
                 success: false,
                 code: error.code ?? "cleanup_validation_failed",
-                error: error.message,
+                error: clientErrorMessage(error),
             });
         }
         onProgress?.({
@@ -575,6 +576,7 @@ export async function executeCleanupPreview({
         .map((result) => ({
             ...result,
             code: "cleanup_recycle_failed",
+            error: clientErrorMessage({ code: "cleanup_recycle_failed" }),
         }));
     const reportedPaths = new Set(recycleOutcome.results.map((result) => result.path));
     const unknown = recycleOutcome.interruption
@@ -583,7 +585,7 @@ export async function executeCleanupPreview({
             .map((entry) => ({
                 path: entry.path,
                 code: recycleOutcome.interruption.code,
-                error: recycleOutcome.interruption.message,
+                error: clientErrorMessage(recycleOutcome.interruption),
             }))
         : [];
 

@@ -50,9 +50,10 @@ var RenderConfig = (function () {
      */
     function merge(target, source) {
         for (var key in source) {
-            if (!source.hasOwnProperty(key)) continue;
+            if (!Object.prototype.hasOwnProperty.call(source, key)) continue;
+            if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
             if (source[key] && typeof source[key] === 'object' && !Array.isArray(source[key])) {
-                if (!target[key]) target[key] = {};
+                if (!Object.prototype.hasOwnProperty.call(target, key) || !target[key] || typeof target[key] !== 'object' || Array.isArray(target[key])) target[key] = {};
                 merge(target[key], source[key]);
             } else {
                 target[key] = source[key];
@@ -111,9 +112,12 @@ var RenderConfig = (function () {
      */
     function set(path, value) {
         var keys = path.split('.');
+        if (keys.some(function (key) {
+            return key === '__proto__' || key === 'constructor' || key === 'prototype';
+        })) throw new Error('Invalid config path.');
         var obj = config;
         for (var i = 0; i < keys.length - 1; i++) {
-            if (!obj[keys[i]]) obj[keys[i]] = {};
+            if (!Object.prototype.hasOwnProperty.call(obj, keys[i]) || !obj[keys[i]] || typeof obj[keys[i]] !== 'object' || Array.isArray(obj[keys[i]])) obj[keys[i]] = {};
             obj = obj[keys[i]];
         }
         obj[keys[keys.length - 1]] = value;

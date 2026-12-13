@@ -21,8 +21,24 @@ import {
 } from "./constants.mjs";
 import { CacheMaintenanceCoordinator } from "./cache-coordinator.mjs";
 import { analyzeArtifact, hasRootIndexHtml } from "./detector.mjs";
-import { getArtifact, openArtifactDownload } from "./github.mjs";
+import { getArtifact, GitHubApiError, openArtifactDownload } from "./github.mjs";
 import { findZipEntry, readEntryPrefix, readZipEntry, readZipIndex } from "./zip.mjs";
+
+export class ArtifactCacheError extends Error {}
+
+export function artifactErrorMessage(error) {
+  if (error instanceof ArtifactCacheError) return error.message;
+  if (error instanceof GitHubApiError) {
+    return ({
+      401: "Select a usable GitHub account and try again.",
+      403: "GitHub denied this request. Check account access and API limits.",
+      404: "The requested GitHub resource was not found or is not accessible.",
+      422: "GitHub could not process the request. Check the supplied values.",
+      429: "GitHub rate limit reached. Try again later.",
+    })[error.status] ?? "GitHub could not complete the request. Try again later.";
+  }
+  return "Artifact request could not be completed.";
+}
 
 const downloads = new Map();
 const indexCache = new Map();
@@ -33,7 +49,7 @@ let metadataWriteSequence = 0;
 function normalizeArtifactId(value) {
   const id = Number.parseInt(value, 10);
   if (!Number.isSafeInteger(id) || id <= 0) {
-    throw new Error("Artifact id must be a positive integer.");
+    throw new ArtifactCacheError("Artifact id must be a positive integer.");
   }
   return String(id);
 }
@@ -64,7 +80,7 @@ async function readMetadataFile(path) {
   } catch (error) {
     if (error?.code === "ENOENT") return null;
     if (error instanceof SyntaxError) {
-      throw new Error(`Cached artifact metadata is invalid: ${path}`, { cause: error });
+      throw new ArtifactCacheError("Cached artifact metadata is invalid. Remove this artifact from the cache and inspect it again.", { cause: error });
     }
     throw error;
   }
@@ -98,10 +114,10 @@ async function downloadCapacityBytes() {
 function assertDownloadFits(bytes, capacity) {
   if (!Number.isFinite(bytes) || bytes <= 0) return;
   if (bytes > MAX_ARCHIVE_BYTES) {
-    throw new Error("Artifact exceeds the 4 GiB ZIP download limit.");
+    throw new ArtifactCacheError("Artifact exceeds the 4 GiB ZIP download limit.");
   }
   if (bytes > capacity) {
-    throw new Error(
+    throw new ArtifactCacheError(
       `Not enough free disk space to cache this artifact. ${formatBytes(bytes)} is required, with ${formatBytes(capacity)} available after the safety reserve.`,
     );
   }
@@ -123,7 +139,7 @@ async function downloadArchive(
     const additionalBytes = totalBytes - reservedBytes;
     const capacity = await downloadCapacityBytes();
     if (additionalBytes > capacity) {
-      throw new Error(
+      throw new ArtifactCacheError(
         `Not enough free disk space to cache this artifact. ${formatBytes(totalBytes)} is required, with ${formatBytes(capacity + reservedBytes)} available after the safety reserve.`,
       );
     }
@@ -146,7 +162,7 @@ async function downloadArchive(
   const resetIdleTimeout = () => {
     clearTimeout(idleTimer);
     idleTimer = setTimeout(() => {
-      controller.abort(new Error("Artifact download stalled for 60 seconds."));
+      controller.abort(new ArtifactCacheError("Artifact download stalled for 60 seconds."));
     }, ARTIFACT_DOWNLOAD_IDLE_TIMEOUT_MS);
   };
   resetIdleTimeout();
@@ -220,11 +236,11 @@ async function downloadArchive(
     transform(chunk, _encoding, callback) {
       received += chunk.length;
       if (received > MAX_ARCHIVE_BYTES) {
-        callback(new Error("Artifact exceeded the 4 GiB ZIP download limit."));
+        callback(new ArtifactCacheError("Artifact exceeded the 4 GiB ZIP download limit."));
         return;
       }
       if (reservedBytes > 0 && received > reservedBytes) {
-        callback(new Error("Artifact download exhausted the available cache space."));
+        callback(new ArtifactCacheError("Artifact download exhausted the available cache space."));
         return;
       }
       resetIdleTimeout();
@@ -262,7 +278,7 @@ async function buildMetadata(token, repository, artifactId, onProgress, signal =
   const paths = pathsFor(artifactId);
   const artifact = await getArtifact(token, repository, paths.id);
   if (artifact.expired) {
-    throw new Error("This GitHub Actions artifact has expired.");
+    throw new ArtifactCacheError("This GitHub Actions artifact has expired.");
   }
 
   await mkdir(CACHE_ROOT, { recursive: true });
@@ -398,7 +414,7 @@ export async function inspectArtifact(
     }
     return buildMetadata(token, repository, paths.id, emit, externalController.signal);
   })();
-  const download = { listeners, operation, abort: () => externalController.abort(new Error("Cache cleared.")) };
+  const download = { listeners, operation, abort: () => externalController.abort(new ArtifactCacheError("Cache cleared.")) };
   downloads.set(key, download);
   try {
     return await operation;
@@ -406,7 +422,7 @@ export async function inspectArtifact(
     emit({
       artifactId: Number(paths.id),
       stage: "error",
-      message: error instanceof Error ? error.message : String(error),
+      message: artifactErrorMessage(error),
     });
     throw error;
   } finally {
@@ -438,10 +454,10 @@ async function getIndex(artifactId) {
 export async function getCachedEntry(artifactId, entryPath) {
   const paths = pathsFor(artifactId);
   const metadata = await cachedMetadata(paths.id);
-  if (!metadata) throw new Error("Artifact is not cached. Inspect it first.");
+  if (!metadata) throw new ArtifactCacheError("Artifact is not cached. Inspect it first.");
   const index = await getIndex(paths.id);
   const entry = findZipEntry(index, entryPath);
-  if (!entry) throw new Error(`File was not found in the artifact: ${entryPath}`);
+  if (!entry) throw new ArtifactCacheError(`File was not found in the artifact: ${entryPath}`);
   return { metadata, archivePath: paths.archive, index, entry };
 }
 
@@ -520,7 +536,7 @@ export async function getCacheSummary() {
     } catch (error) {
       errors.push({
         id,
-        message: error instanceof Error ? error.message : String(error),
+        message: artifactErrorMessage(error),
       });
     }
   }

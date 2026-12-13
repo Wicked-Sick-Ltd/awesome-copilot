@@ -36,14 +36,16 @@ export const DEFAULT_PREFS = Object.freeze({
   },
 });
 
+export class PreferenceInputError extends Error {}
+
 export function normalizeRepository(value) {
   const repository = String(value ?? "").trim().replace(/^https?:\/\/github\.com\//i, "");
   const match = repository.match(/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?$/);
   if (!match) {
-    throw new Error("Repository must use the owner/name format.");
+    throw new PreferenceInputError("Repository must use the owner/name format.");
   }
   if ([match[1], match[2]].some((part) => part === "." || part === "..")) {
-    throw new Error("Repository owner and name cannot be dot segments.");
+    throw new PreferenceInputError("Repository owner and name cannot be dot segments.");
   }
   return `${match[1]}/${match[2]}`;
 }
@@ -249,10 +251,10 @@ export function setFavoriteRepository(preferences, value, favorite) {
   ).filter((item) => item !== repository);
   if (favorite) {
     if (preferences.repositories.pinned === repository) {
-      throw new Error("The pinned repository is already available in quick switch.");
+      throw new PreferenceInputError("The pinned repository is already available in quick switch.");
     }
     if (favorites.length >= MAX_FAVORITE_REPOSITORIES) {
-      throw new Error("You can favorite up to three repositories.");
+      throw new PreferenceInputError("You can favorite up to three repositories.");
     }
     favorites.unshift(repository);
   }

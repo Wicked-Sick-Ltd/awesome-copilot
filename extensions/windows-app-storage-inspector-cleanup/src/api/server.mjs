@@ -1,3 +1,4 @@
+import { clientErrorMessage } from "../core/client-errors.mjs";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -16,10 +17,11 @@ function sendJson(response, statusCode, value) {
     response.end(JSON.stringify(value));
 }
 
+
 function sendError(response, error) {
     sendJson(response, error.statusCode ?? 400, {
         code: error.code ?? "storage_inspector_error",
-        message: error.message ?? String(error),
+        message: clientErrorMessage(error),
     });
 }
 
