@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-const source = readFileSync(new URL("./notebook-canvas.mjs", import.meta.url), "utf8");
+const source = readFileSync(new URL("./python-runner.mjs", import.meta.url), "utf8");
 const runner = source.slice(source.indexOf("const pythonRunner = String.raw`") + "const pythonRunner = String.raw`".length);
 const windowsLock = runner.slice(runner.indexOf("def lock_windows_process_creation"), runner.indexOf("def lock_macos_process_creation"));
 
