@@ -58,15 +58,27 @@ function isInsideDir(child, parent) {
 // A bare "gh" would be looked up there first on Windows (and via empty or
 // relative PATH entries elsewhere), so resolve gh to an absolute path from
 // absolute PATH entries outside that directory and run exactly that file.
-function resolveTrustedGh(repoCwd) {
+// `gh pr list` then runs git to identify the repository. That lookup follows
+// PATH, and an empty or relative entry resolves against the child working
+// directory, so a git, git.exe, or git.bat planted in the session would run.
+// The child therefore gets only those same trusted directories.
+function trustedPathDirs(repoCwd) {
 	const workspace = realpathOrNull(repoCwd) || path.resolve(repoCwd);
-	const names = process.platform === "win32" ? ["gh.com", "gh.exe"] : ["gh"];
-	const entries = (process.env.PATH || "").split(path.delimiter);
-	for (const rawDir of entries) {
+	const trusted = [];
+	for (const rawDir of (process.env.PATH || "").split(path.delimiter)) {
 		const dir = process.platform === "win32" ? rawDir.replace(/^"(.*)"$/, "$1") : rawDir;
 		if (!dir || !path.isAbsolute(dir)) continue;
 		const realDir = realpathOrNull(dir);
 		if (!realDir || isInsideDir(realDir, workspace)) continue;
+		trusted.push(dir);
+	}
+	return trusted;
+}
+
+function resolveTrustedGh(repoCwd, trusted) {
+	const workspace = realpathOrNull(repoCwd) || path.resolve(repoCwd);
+	const names = process.platform === "win32" ? ["gh.com", "gh.exe"] : ["gh"];
+	for (const dir of trusted) {
 		for (const name of names) {
 			const real = realpathOrNull(path.join(dir, name));
 			if (!real || isInsideDir(real, workspace)) continue;
@@ -80,6 +92,16 @@ function resolveTrustedGh(repoCwd) {
 		}
 	}
 	return null;
+}
+
+function ghChildEnv(trustedDirs) {
+	const env = { ...process.env };
+	for (const key of Object.keys(env)) {
+		if (key.toLowerCase() === "path") delete env[key];
+	}
+	// An empty PATH is a single empty element, which git lookup treats as ".".
+	env.PATH = trustedDirs.join(path.delimiter);
+	return env;
 }
 
 function failLoad(message) {
@@ -96,7 +118,8 @@ function loadOpenPRs() {
 	if (loadPRsPromise) return loadPRsPromise;
 
 	const repoCwd = process.cwd();
-	const ghPath = resolveTrustedGh(repoCwd);
+	const trusted = trustedPathDirs(repoCwd);
+	const ghPath = resolveTrustedGh(repoCwd, trusted);
 	if (!ghPath) {
 		failLoad("GitHub CLI (gh) was not found on PATH outside the session directory.");
 		return Promise.resolve(false);
@@ -115,7 +138,7 @@ function loadOpenPRs() {
 				"--json",
 				"number,title,author,additions,deletions,body",
 			],
-			{ cwd: repoCwd, maxBuffer: 1024 * 1024 },
+			{ cwd: repoCwd, env: ghChildEnv(trusted), maxBuffer: 1024 * 1024 },
 			(err, stdout) => {
 				loadPRsPromise = null;
 				if (err) {

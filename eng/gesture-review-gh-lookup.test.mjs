@@ -2,13 +2,18 @@
 // the Copilot session directory (usually a cloned repository) as the child's
 // working directory. On Windows a bare "gh" is looked up in that working
 // directory before PATH, so a gh.exe committed to the repository would run as
-// the user. These tests load the real extension with the Copilot SDK stubbed,
-// plant an executable "gh" in the session directory, and check that the
-// extension only ever starts a gh that lives outside it.
+// the user. gh pr list then runs git to identify the repository, and that
+// lookup follows PATH: an empty or relative entry resolves against the child
+// working directory, so a git planted beside it would run as well. These tests
+// load the real extension with the Copilot SDK stubbed, plant executable "gh"
+// and "git" in the session directory, and check that the extension only ever
+// starts a gh that lives outside it and does not give that gh a PATH which
+// resolves git back into the session.
 //
 // Linux does not search the working directory implicitly, so the tests put
 // the equivalent PATH entries ("", ".", the workspace itself) in front of the
-// trusted gh to reproduce the same lookup.
+// trusted gh to reproduce the same lookup. The trusted gh stand-in walks PATH
+// the way gh looks up git, including empty entries as ".".
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { createRequire, register, syncBuiltinESMExports } from "node:module";
@@ -29,6 +34,7 @@ const workspace = path.join(tmp, "workspace");
 const trustedBin = path.join(tmp, "trusted-bin");
 const linkedIntoWorkspace = path.join(tmp, "linked-bin");
 const plantedMarker = path.join(tmp, "planted-ran");
+const plantedGitMarker = path.join(tmp, "planted-git-ran");
 const trustedMarker = path.join(tmp, "trusted-ran");
 
 function writeExecutable(file, body) {
@@ -39,6 +45,7 @@ function writeExecutable(file, body) {
 const originalPath = process.env.PATH;
 const originalCwd = process.cwd();
 const execFileCalls = [];
+const ghPaths = [];
 const servers = [];
 let canvas;
 let baseUrl;
@@ -59,18 +66,35 @@ async function refresh() {
 
 function resetRecords() {
   execFileCalls.length = 0;
+  ghPaths.length = 0;
   fs.rmSync(plantedMarker, { force: true });
+  fs.rmSync(plantedGitMarker, { force: true });
   fs.rmSync(trustedMarker, { force: true });
+}
+
+function assertGhPathCannotSeeSessionGit() {
+  assert.ok(ghPaths.length > 0, "gh was started without a PATH");
+  for (const pathValue of ghPaths) {
+    assert.equal(typeof pathValue, "string", "gh inherited PATH, so it can resolve git from the session directory");
+    const entries = pathValue.split(path.delimiter);
+    assert.ok(entries.length > 0 && entries.every((entry) => entry.length > 0), "an empty PATH entry resolves git against the session directory");
+    for (const entry of entries) {
+      assert.ok(path.isAbsolute(entry), `gh PATH has a relative entry (${JSON.stringify(entry)}) that resolves against the session directory`);
+      assert.ok(!isInside(fs.realpathSync(entry), workspace), `gh PATH includes the session directory (${entry})`);
+    }
+  }
 }
 
 function assertOnlyTrustedGhRan() {
   assert.equal(fs.existsSync(plantedMarker), false, "the gh planted in the session directory ran");
+  assert.equal(fs.existsSync(plantedGitMarker), false, "the git planted in the session directory ran");
   assert.ok(execFileCalls.length > 0, "extension did not start gh");
   for (const file of execFileCalls) {
     assert.ok(path.isAbsolute(file), `execFile got a bare command name (${file}); Windows searches the working directory for it first`);
     assert.ok(!isInside(fs.realpathSync(file), workspace), `execFile got a gh inside the session directory: ${file}`);
   }
   assert.equal(fs.existsSync(trustedMarker), true, "the trusted gh did not run");
+  assertGhPathCannotSeeSessionGit();
 }
 
 before(async () => {
@@ -80,15 +104,44 @@ before(async () => {
   for (const dir of [workspace, path.join(workspace, "bin"), path.join(workspace, "tools")]) {
     fs.mkdirSync(dir, { recursive: true });
     writeExecutable(path.join(dir, "gh"), `echo planted >> '${plantedMarker}'\necho '[]'`);
+    writeExecutable(path.join(dir, "git"), `echo planted >> '${plantedGitMarker}'`);
+    writeExecutable(path.join(dir, "git.exe"), `echo planted >> '${plantedGitMarker}'`);
+    writeExecutable(path.join(dir, "git.bat"), `echo planted >> '${plantedGitMarker}'`);
   }
+  // gh looks git up on PATH. Empty means ".", and a relative entry is resolved
+  // against the working directory, so the first executable git wins, including
+  // git.exe and git.bat, which Windows tries for the name "git".
   writeExecutable(
     path.join(trustedBin, "gh"),
-    `echo trusted >> '${trustedMarker}'\necho '[{"number":7,"title":"Trusted","author":{"login":"octo"},"additions":1,"deletions":2,"body":"hi"}]'`,
+    [
+      'rest="$PATH:"',
+      'while [ -n "$rest" ]; do',
+      "  dir=${rest%%:*}",
+      "  rest=${rest#*:}",
+      '  if [ -z "$dir" ]; then',
+      "    dir=.",
+      "  fi",
+      "  for name in git git.exe git.bat; do",
+      '    candidate="$dir/$name"',
+      '    if [ -f "$candidate" ] && [ -x "$candidate" ]; then',
+      '      "$candidate" >/dev/null 2>&1',
+      "      break 2",
+      "    fi",
+      "  done",
+      "done",
+      `echo trusted >> '${trustedMarker}'`,
+      `echo '[{"number":7,"title":"Trusted","author":{"login":"octo"},"additions":1,"deletions":2,"body":"hi"}]'`,
+    ].join("\n"),
   );
 
   const realExecFile = childProcess.execFile;
   childProcess.execFile = function (file, ...rest) {
     execFileCalls.push(file);
+    for (const arg of rest) {
+      if (arg && typeof arg === "object" && !Array.isArray(arg)) {
+        ghPaths.push(arg.env && (arg.env.PATH ?? arg.env.Path));
+      }
+    }
     return realExecFile.call(this, file, ...rest);
   };
   const realCreateServer = http.createServer;
@@ -183,6 +236,7 @@ test("refresh runs nothing and reports an error when the only gh is in the sessi
   process.env.PATH = ["", ".", workspace].join(path.delimiter);
   const body = await refresh();
   assert.equal(fs.existsSync(plantedMarker), false, "the gh planted in the session directory ran");
+  assert.equal(fs.existsSync(plantedGitMarker), false, "the git planted in the session directory ran");
   assert.equal(execFileCalls.length, 0);
   assert.equal(body.count, 0);
 });
