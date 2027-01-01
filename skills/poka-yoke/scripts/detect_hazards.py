@@ -325,6 +325,22 @@ SKIP_DIRS = {
 }
 
 
+def repository_containment_root(scan_root: Path) -> Path:
+    """Git checkout boundary: planted binaries anywhere in the same repo must be rejected."""
+    current = scan_root.resolve()
+    for directory in (current, *current.parents):
+        if (directory / ".git").exists():
+            return directory
+    return current
+
+
+def _inside_repository_containment(path: Path, containment_root: Path) -> bool:
+    try:
+        return path.resolve().is_relative_to(containment_root.resolve())
+    except (OSError, ValueError):
+        return False
+
+
 def resolve_git(repo: Path) -> str | None:
     """Absolute path to git from an absolute PATH entry outside the scanned repository.
 
@@ -332,24 +348,29 @@ def resolve_git(repo: Path) -> str | None:
     "git" lets Windows run a git.exe planted there before searching PATH, and a relative or
     in-repo PATH entry does the same anywhere, so git is resolved here and run by path.
     """
-    repo = repo.resolve()
+    containment_root = repository_containment_root(repo)
     names = ("git.exe",) if os.name == "nt" else ("git",)
     for entry in os.environ.get("PATH", "").split(os.pathsep):
         entry = entry.strip().strip('"')
         if not entry or not os.path.isabs(entry):
             continue
         try:
-            if Path(entry).resolve().is_relative_to(repo):
-                continue
+            entry_dir = Path(entry).resolve()
         except OSError:
             continue
+        if _inside_repository_containment(entry_dir, containment_root):
+            continue
         for name in names:
-            candidate = Path(entry) / name
-            if not candidate.is_file() or not os.access(candidate, os.X_OK):
+            candidate = entry_dir / name
+            try:
+                if not candidate.is_file() or not os.access(candidate, os.X_OK):
+                    continue
+                resolved = candidate.resolve()
+            except OSError:
                 continue
-            if candidate.resolve().is_relative_to(repo):
+            if _inside_repository_containment(resolved, containment_root):
                 continue
-            return str(candidate)
+            return str(resolved)
     return None
 
 

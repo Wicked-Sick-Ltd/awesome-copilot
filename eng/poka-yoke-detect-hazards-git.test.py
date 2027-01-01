@@ -89,6 +89,51 @@ class DetectHazardsGitTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["files_scanned"], 1)
 
+    def test_subdirectory_scan_does_not_run_git_elsewhere_in_repository(self):
+        subdir = self.repo / "pkg" / "service"
+        subdir.mkdir(parents=True)
+        (subdir / "worker.py").write_text("y = 2\n", encoding="utf-8")
+        self._git("add", "pkg/service/worker.py")
+        self._git("commit", "-q", "-m", "add subdir")
+        (subdir / "worker.py").write_text("y = 2\ntry:\n    pass\nexcept:\n    pass\n",
+                                          encoding="utf-8")
+        bindir = self.repo / "vendor" / "bin"
+        self.plant_git(bindir)
+        env = dict(os.environ)
+        env["PATH"] = os.pathsep.join([str(bindir), env.get("PATH", "")])
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--paths",
+                "pkg/service",
+                "--repo",
+                str(self.repo),
+                "--json",
+            ],
+            cwd=self.repo,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertFalse(self.marker.exists(),
+                         "planted git elsewhere in the repository was executed from a subdirectory scan")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_resolve_git_skips_unreadable_path_entries(self):
+        module = load_module()
+        blocked = self.root / "unreadable-path-dir"
+        blocked.mkdir()
+        os.chmod(blocked, 0)
+        self.addCleanup(lambda: blocked.chmod(0o755) if blocked.exists() else None)
+        trusted_dir = str(pathlib.Path(REAL_GIT).parent)
+        env_path = os.pathsep.join([str(blocked), trusted_dir])
+        with unittest.mock.patch.dict(os.environ, {"PATH": env_path}, clear=False):
+            resolved = module.resolve_git(self.repo)
+        self.assertIsNotNone(resolved)
+        self.assertFalse(pathlib.Path(resolved).resolve().is_relative_to(self.repo.resolve()))
+
     def test_git_is_launched_by_absolute_path_outside_repo(self):
         self.plant_git(self.repo)
         module = load_module()
