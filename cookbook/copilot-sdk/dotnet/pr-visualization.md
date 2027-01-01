@@ -36,6 +36,8 @@ dotnet run -- --repo github/copilot-sdk
 
 ```csharp
 using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
 using GitHub.Copilot;
 
 // ============================================================================
@@ -43,6 +45,38 @@ using GitHub.Copilot;
 // ============================================================================
 
 string? gitPath = null;
+
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+static extern int GetLongPathName(string shortPath, StringBuilder longPath, int capacity);
+
+static StringComparison PathComparison =>
+    OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+        ? StringComparison.OrdinalIgnoreCase
+        : StringComparison.Ordinal;
+
+string ExpandShortPath(string path)
+{
+    if (!OperatingSystem.IsWindows()) return path;
+    var builder = new StringBuilder(512);
+    while (true)
+    {
+        var length = GetLongPathName(path, builder, builder.Capacity);
+        if (length == 0) return path;
+        if (length < builder.Capacity) return builder.ToString(0, length);
+        builder.Capacity = length + 1;
+    }
+}
+
+string NormalizePath(string path) => ExpandShortPath(RealPath(path));
+
+bool IsInsideDirectory(string child, string parent)
+{
+    child = NormalizePath(child);
+    parent = NormalizePath(parent);
+    if (string.Equals(child, parent, PathComparison)) return true;
+    var prefix = parent.EndsWith(Path.DirectorySeparatorChar) ? parent : parent + Path.DirectorySeparatorChar;
+    return child.StartsWith(prefix, PathComparison);
+}
 
 string RealPath(string path, int depth = 0)
 {
@@ -68,20 +102,19 @@ string? FindGit()
 {
     if (gitPath != null) return gitPath;
     var windows = OperatingSystem.IsWindows();
-    var repoDir = RealPath(Environment.CurrentDirectory);
+    var repoDir = NormalizePath(Environment.CurrentDirectory);
     foreach (var rawEntry in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator))
     {
         var entry = windows ? rawEntry.Trim().Trim('"') : rawEntry;
         if (entry.Length == 0 || !Path.IsPathFullyQualified(entry)) continue;
         try
         {
-            var candidate = Path.Combine(entry, windows ? "git.exe" : "git");
+            var entryDir = NormalizePath(entry);
+            var candidate = Path.Combine(entryDir, windows ? "git.exe" : "git");
             if (!File.Exists(candidate)) continue;
             if (!windows && (File.GetUnixFileMode(candidate) & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) == 0) continue;
-            var resolved = RealPath(candidate);
-            var relative = Path.GetRelativePath(repoDir, resolved);
-            var insideRepo = relative == "." || (!Path.IsPathRooted(relative) && relative != ".." && !relative.StartsWith(".." + Path.DirectorySeparatorChar));
-            if (insideRepo) continue;
+            var resolved = NormalizePath(candidate);
+            if (IsInsideDirectory(resolved, repoDir)) continue;
             gitPath = resolved;
             return gitPath;
         }

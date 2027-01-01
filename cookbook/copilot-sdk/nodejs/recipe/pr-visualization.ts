@@ -12,6 +12,23 @@ import * as readline from "node:readline";
 
 let gitPath: string | null | undefined;
 
+function realPathNative(file: string): string {
+    const native = (realpathSync as { native?: typeof realpathSync }).native;
+    return native ? native(file) : realpathSync(file);
+}
+
+function pathKey(file: string): string {
+    const resolved = path.resolve(file);
+    return process.platform === "win32" || process.platform === "darwin" ? resolved.toLowerCase() : resolved;
+}
+
+function isInsideDirectory(child: string, parent: string): boolean {
+    const childKey = pathKey(child);
+    const parentKey = pathKey(parent);
+    const prefix = parentKey.endsWith(path.sep) ? parentKey : `${parentKey}${path.sep}`;
+    return childKey === parentKey || childKey.startsWith(prefix);
+}
+
 // A bare "git" on Windows runs git.exe from the current directory before PATH,
 // and the current directory is the repository being inspected. Only accept git
 // from fully qualified PATH entries, outside that repository, and run it by path.
@@ -19,7 +36,7 @@ function findGit(): string | null {
     if (gitPath !== undefined) return gitPath;
     gitPath = null;
     const windows = process.platform === "win32";
-    const repoDir = realpathSync(process.cwd());
+    const repoDir = realPathNative(process.cwd());
     for (let entry of (process.env.PATH ?? "").split(path.delimiter)) {
         if (windows) entry = entry.trim().replace(/^"(.*)"$/, "$1");
         const fullyQualified = windows
@@ -27,13 +44,12 @@ function findGit(): string | null {
             : path.isAbsolute(entry);
         if (!fullyQualified) continue;
         try {
-            const candidate = path.join(entry, windows ? "git.exe" : "git");
+            const entryDir = realPathNative(entry);
+            const candidate = path.join(entryDir, windows ? "git.exe" : "git");
             if (!statSync(candidate).isFile()) continue;
             if (!windows) accessSync(candidate, constants.X_OK);
-            const resolved = realpathSync(candidate);
-            const relative = path.relative(repoDir, resolved);
-            const insideRepo = relative === "" || (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`));
-            if (insideRepo) continue;
+            const resolved = realPathNative(candidate);
+            if (isInsideDirectory(resolved, repoDir)) continue;
             gitPath = resolved;
             break;
         } catch {

@@ -62,12 +62,38 @@ def _is_fully_qualified(entry):
         return bool(drive) and rest[:1] in ("\\", "/")
     return os.path.isabs(entry)
 
-def _is_inside(path, directory):
+def _realpath(path):
+    resolved = os.path.realpath(path)
+    if os.name != "nt":
+        return resolved
     try:
-        common = os.path.commonpath([path, directory])
-    except ValueError:
-        return False
-    return os.path.normcase(common) == os.path.normcase(directory)
+        import ctypes
+
+        get_long = ctypes.windll.kernel32.GetLongPathNameW
+        buf = ctypes.create_unicode_buffer(512)
+        while True:
+            length = get_long(resolved, buf, len(buf))
+            if length == 0:
+                return resolved
+            if length < len(buf):
+                return buf.value
+            buf = ctypes.create_unicode_buffer(length + 1)
+    except (AttributeError, OSError):
+        return resolved
+
+def _path_key(path):
+    resolved = os.path.abspath(path)
+    if os.name == "nt":
+        return os.path.normcase(resolved)
+    if sys.platform == "darwin":
+        return resolved.casefold()
+    return resolved
+
+def _is_inside(path, directory):
+    child = _path_key(path)
+    parent = _path_key(directory)
+    parent_prefix = parent if parent.endswith(os.sep) else parent + os.sep
+    return child == parent or child.startswith(parent_prefix)
 
 @functools.cache
 def find_git():
@@ -75,17 +101,21 @@ def find_git():
     # PATH, and the current directory is the repository being inspected. Only
     # accept git from fully qualified PATH entries, outside that repository,
     # and run it by path.
-    repo_dir = os.path.realpath(os.getcwd())
+    repo_dir = _realpath(os.getcwd())
     name = "git.exe" if os.name == "nt" else "git"
     for entry in os.environ.get("PATH", "").split(os.pathsep):
         if os.name == "nt":
             entry = entry.strip().strip('"')
         if not _is_fully_qualified(entry):
             continue
-        candidate = os.path.join(entry, name)
+        try:
+            entry_dir = _realpath(entry)
+        except OSError:
+            continue
+        candidate = os.path.join(entry_dir, name)
         if not (os.path.isfile(candidate) and os.access(candidate, os.X_OK)):
             continue
-        resolved = os.path.realpath(candidate)
+        resolved = _realpath(candidate)
         if _is_inside(resolved, repo_dir):
             continue
         return resolved
