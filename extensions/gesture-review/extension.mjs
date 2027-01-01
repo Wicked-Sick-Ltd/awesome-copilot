@@ -1,4 +1,6 @@
 import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
 import { execFile } from "node:child_process";
 import { createCanvas, joinSession } from "@github/copilot-sdk/extension";
 
@@ -39,14 +41,70 @@ function shortDescription(body) {
 	return line.length > 140 ? line.slice(0, 137) + "..." : line;
 }
 
+function realpathOrNull(p) {
+	try {
+		return fs.realpathSync(p);
+	} catch {
+		return null;
+	}
+}
+
+function isInsideDir(child, parent) {
+	const rel = path.relative(parent, child);
+	return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+// The session directory is usually a repository the user did not write.
+// A bare "gh" would be looked up there first on Windows (and via empty or
+// relative PATH entries elsewhere), so resolve gh to an absolute path from
+// absolute PATH entries outside that directory and run exactly that file.
+function resolveTrustedGh(repoCwd) {
+	const workspace = realpathOrNull(repoCwd) || path.resolve(repoCwd);
+	const names = process.platform === "win32" ? ["gh.com", "gh.exe"] : ["gh"];
+	const entries = (process.env.PATH || "").split(path.delimiter);
+	for (const rawDir of entries) {
+		const dir = process.platform === "win32" ? rawDir.replace(/^"(.*)"$/, "$1") : rawDir;
+		if (!dir || !path.isAbsolute(dir)) continue;
+		const realDir = realpathOrNull(dir);
+		if (!realDir || isInsideDir(realDir, workspace)) continue;
+		for (const name of names) {
+			const real = realpathOrNull(path.join(dir, name));
+			if (!real || isInsideDir(real, workspace)) continue;
+			try {
+				if (!fs.statSync(real).isFile()) continue;
+				if (process.platform !== "win32") fs.accessSync(real, fs.constants.X_OK);
+			} catch {
+				continue;
+			}
+			return real;
+		}
+	}
+	return null;
+}
+
+function failLoad(message) {
+	lastLoadError = message;
+	prList = [];
+	currentPR = null;
+	console.error("gesture-review: failed to load PRs:", lastLoadError);
+	broadcast("prlist", prList);
+	broadcast("load_error", { message: lastLoadError });
+}
+
 function loadOpenPRs() {
 	// De-dupe: return existing in-flight promise if one is running
 	if (loadPRsPromise) return loadPRsPromise;
 
+	const repoCwd = process.cwd();
+	const ghPath = resolveTrustedGh(repoCwd);
+	if (!ghPath) {
+		failLoad("GitHub CLI (gh) was not found on PATH outside the session directory.");
+		return Promise.resolve(false);
+	}
+
 	loadPRsPromise = new Promise((resolve) => {
-		const repoCwd = process.cwd();
 		execFile(
-			"gh",
+			ghPath,
 			[
 				"pr",
 				"list",
@@ -61,12 +119,7 @@ function loadOpenPRs() {
 			(err, stdout) => {
 				loadPRsPromise = null;
 				if (err) {
-					lastLoadError = normalizeErrorMessage(err);
-					prList = [];
-					currentPR = null;
-					console.error("gesture-review: failed to load PRs:", lastLoadError);
-					broadcast("prlist", prList);
-					broadcast("load_error", { message: lastLoadError });
+					failLoad(normalizeErrorMessage(err));
 					resolve(false);
 					return;
 				}
