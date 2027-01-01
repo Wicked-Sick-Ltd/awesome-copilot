@@ -8,6 +8,7 @@ on:
       - "extensions/**"
       - "eng/validate-plugins.mjs"
       - "eng/edit-tutorial-install.test.mjs"
+      - "eng/gesture-review-gh-lookup.test.mjs"
       - ".github/workflows/validate-canvas-extensions.yml"
 
 permissions:
@@ -38,3 +39,6 @@ jobs:
 
       - name: Check edit-tutorial installs only locked dependencies
         run: node --test eng/edit-tutorial-install.test.mjs
+
+      - name: Check gesture-review only runs a gh from outside the session directory
+        run: node --test eng/gesture-review-gh-lookup.test.mjs
