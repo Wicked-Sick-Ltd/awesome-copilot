@@ -40,8 +40,12 @@ import com.github.copilot.rpc.SystemMessageConfig;
 import com.github.copilot.rpc.ToolSearchConfig;
 import java.io.BufferedReader;
 import java.io.EOFException;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
 import java.util.regex.Pattern;
 
 public class PRVisualization {
@@ -160,9 +164,45 @@ public class PRVisualization {
     // Git & GitHub Detection
     // ============================================================================
 
+    private static String gitPath;
+
+    // A bare "git" on Windows runs git.exe from the current directory before PATH,
+    // and the current directory is the repository being inspected. Only accept git
+    // from fully qualified PATH entries, outside that repository, and run it by path.
+    private static String findGit() throws IOException {
+        if (gitPath != null) return gitPath;
+        boolean windows = System.getProperty("os.name").toLowerCase().startsWith("windows");
+        Path repoDir = Path.of("").toAbsolutePath().toRealPath();
+        String pathEnv = System.getenv("PATH");
+        if (pathEnv == null) return null;
+        for (String entry : pathEnv.split(Pattern.quote(File.pathSeparator))) {
+            if (windows) entry = entry.strip().replaceAll("^\"(.*)\"$", "$1");
+            boolean fullyQualified = windows
+                ? entry.matches("^(?:[a-zA-Z]:[\\\\/]|\\\\\\\\[^\\\\/]).*")
+                : entry.startsWith("/");
+            if (!fullyQualified) continue;
+            try {
+                Path candidate = Path.of(entry, windows ? "git.exe" : "git");
+                if (!Files.isRegularFile(candidate) || !Files.isExecutable(candidate)) continue;
+                Path resolved = candidate.toRealPath();
+                if (resolved.startsWith(repoDir)) continue;
+                gitPath = resolved.toString();
+                return gitPath;
+            } catch (InvalidPathException | IOException e) {
+                // Skip PATH entries that cannot be read
+            }
+        }
+        return null;
+    }
+
     private static boolean isGitRepo() {
         try {
-            Process proc = Runtime.getRuntime().exec(new String[]{"git", "rev-parse", "--git-dir"});
+            String git = findGit();
+            if (git == null) return false;
+            Process proc = new ProcessBuilder(git, "rev-parse", "--git-dir")
+                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                .redirectError(ProcessBuilder.Redirect.DISCARD)
+                .start();
             return proc.waitFor() == 0;
         } catch (Exception e) {
             return false;
@@ -171,7 +211,11 @@ public class PRVisualization {
 
     private static String getGitHubRemote() {
         try {
-            Process proc = Runtime.getRuntime().exec(new String[]{"git", "remote", "get-url", "origin"});
+            String git = findGit();
+            if (git == null) return null;
+            Process proc = new ProcessBuilder(git, "remote", "get-url", "origin")
+                .redirectError(ProcessBuilder.Redirect.DISCARD)
+                .start();
             try (BufferedReader reader = new BufferedReader(new InputStreamReader(proc.getInputStream()))) {
                 String remoteURL = reader.readLine();
                 if (remoteURL == null) return null;

@@ -1,16 +1,69 @@
 #!/usr/bin/env tsx
 
 import { CopilotClient, approveAll } from "@github/copilot-sdk";
-import { execSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
+import { accessSync, constants, realpathSync, statSync } from "node:fs";
+import * as path from "node:path";
 import * as readline from "node:readline";
 
 // ============================================================================
 // Git & GitHub Detection
 // ============================================================================
 
+let gitPath: string | null | undefined;
+
+function realPathNative(file: string): string {
+    const native = (realpathSync as { native?: typeof realpathSync }).native;
+    return native ? native(file) : realpathSync(file);
+}
+
+function pathKey(file: string): string {
+    const resolved = path.resolve(file);
+    return process.platform === "win32" || process.platform === "darwin" ? resolved.toLowerCase() : resolved;
+}
+
+function isInsideDirectory(child: string, parent: string): boolean {
+    const childKey = pathKey(child);
+    const parentKey = pathKey(parent);
+    const prefix = parentKey.endsWith(path.sep) ? parentKey : `${parentKey}${path.sep}`;
+    return childKey === parentKey || childKey.startsWith(prefix);
+}
+
+// A bare "git" on Windows runs git.exe from the current directory before PATH,
+// and the current directory is the repository being inspected. Only accept git
+// from fully qualified PATH entries, outside that repository, and run it by path.
+function findGit(): string | null {
+    if (gitPath !== undefined) return gitPath;
+    gitPath = null;
+    const windows = process.platform === "win32";
+    const repoDir = realPathNative(process.cwd());
+    for (let entry of (process.env.PATH ?? "").split(path.delimiter)) {
+        if (windows) entry = entry.trim().replace(/^"(.*)"$/, "$1");
+        const fullyQualified = windows
+            ? /^(?:[a-zA-Z]:[\\/]|\\\\[^\\/])/.test(entry)
+            : path.isAbsolute(entry);
+        if (!fullyQualified) continue;
+        try {
+            const entryDir = realPathNative(entry);
+            const candidate = path.join(entryDir, windows ? "git.exe" : "git");
+            if (!statSync(candidate).isFile()) continue;
+            if (!windows) accessSync(candidate, constants.X_OK);
+            const resolved = realPathNative(candidate);
+            if (isInsideDirectory(resolved, repoDir)) continue;
+            gitPath = resolved;
+            break;
+        } catch {
+            continue;
+        }
+    }
+    return gitPath;
+}
+
 function isGitRepo(): boolean {
+    const git = findGit();
+    if (!git) return false;
     try {
-        execSync("git rev-parse --git-dir", { stdio: "ignore" });
+        execFileSync(git, ["rev-parse", "--git-dir"], { stdio: "ignore" });
         return true;
     } catch {
         return false;
@@ -18,8 +71,10 @@ function isGitRepo(): boolean {
 }
 
 function getGitHubRemote(): string | null {
+    const git = findGit();
+    if (!git) return null;
     try {
-        const remoteUrl = execSync("git remote get-url origin", {
+        const remoteUrl = execFileSync(git, ["remote", "get-url", "origin"], {
             encoding: "utf-8",
         }).trim();
 

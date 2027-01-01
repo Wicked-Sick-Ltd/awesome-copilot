@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import asyncio
+import functools
 import subprocess
 import sys
 import os
@@ -17,10 +18,78 @@ from copilot import (
 # Git & GitHub Detection
 # ============================================================================
 
+def _is_fully_qualified(entry):
+    if os.name == "nt":
+        drive, rest = os.path.splitdrive(entry)
+        return bool(drive) and rest[:1] in ("\\", "/")
+    return os.path.isabs(entry)
+
+def _realpath(path):
+    resolved = os.path.realpath(path)
+    if os.name != "nt":
+        return resolved
+    try:
+        import ctypes
+
+        get_long = ctypes.windll.kernel32.GetLongPathNameW
+        buf = ctypes.create_unicode_buffer(512)
+        while True:
+            length = get_long(resolved, buf, len(buf))
+            if length == 0:
+                return resolved
+            if length < len(buf):
+                return buf.value
+            buf = ctypes.create_unicode_buffer(length + 1)
+    except (AttributeError, OSError):
+        return resolved
+
+def _path_key(path):
+    resolved = os.path.abspath(path)
+    if os.name == "nt":
+        return os.path.normcase(resolved)
+    if sys.platform == "darwin":
+        return resolved.casefold()
+    return resolved
+
+def _is_inside(path, directory):
+    child = _path_key(path)
+    parent = _path_key(directory)
+    parent_prefix = parent if parent.endswith(os.sep) else parent + os.sep
+    return child == parent or child.startswith(parent_prefix)
+
+@functools.cache
+def find_git():
+    # A bare "git" on Windows runs git.exe from the current directory before
+    # PATH, and the current directory is the repository being inspected. Only
+    # accept git from fully qualified PATH entries, outside that repository,
+    # and run it by path.
+    repo_dir = _realpath(os.getcwd())
+    name = "git.exe" if os.name == "nt" else "git"
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if os.name == "nt":
+            entry = entry.strip().strip('"')
+        if not _is_fully_qualified(entry):
+            continue
+        try:
+            entry_dir = _realpath(entry)
+        except OSError:
+            continue
+        candidate = os.path.join(entry_dir, name)
+        if not (os.path.isfile(candidate) and os.access(candidate, os.X_OK)):
+            continue
+        resolved = _realpath(candidate)
+        if _is_inside(resolved, repo_dir):
+            continue
+        return resolved
+    return None
+
 def is_git_repo():
+    git = find_git()
+    if not git:
+        return False
     try:
         subprocess.run(
-            ["git", "rev-parse", "--git-dir"],
+            [git, "rev-parse", "--git-dir"],
             check=True,
             capture_output=True
         )
@@ -29,9 +98,12 @@ def is_git_repo():
         return False
 
 def get_github_remote():
+    git = find_git()
+    if not git:
+        return None
     try:
         result = subprocess.run(
-            ["git", "remote", "get-url", "origin"],
+            [git, "remote", "get-url", "origin"],
             check=True,
             capture_output=True,
             text=True

@@ -36,26 +36,115 @@ dotnet run -- --repo github/copilot-sdk
 
 ```csharp
 using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
 using GitHub.Copilot;
 
 // ============================================================================
 // Git & GitHub Detection
 // ============================================================================
 
+string? gitPath = null;
+
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+static extern int GetLongPathName(string shortPath, StringBuilder longPath, int capacity);
+
+static StringComparison PathComparison =>
+    OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+        ? StringComparison.OrdinalIgnoreCase
+        : StringComparison.Ordinal;
+
+string ExpandShortPath(string path)
+{
+    if (!OperatingSystem.IsWindows()) return path;
+    var builder = new StringBuilder(512);
+    while (true)
+    {
+        var length = GetLongPathName(path, builder, builder.Capacity);
+        if (length == 0) return path;
+        if (length < builder.Capacity) return builder.ToString(0, length);
+        builder.Capacity = length + 1;
+    }
+}
+
+string NormalizePath(string path) => ExpandShortPath(RealPath(path));
+
+bool IsInsideDirectory(string child, string parent)
+{
+    child = NormalizePath(child);
+    parent = NormalizePath(parent);
+    if (string.Equals(child, parent, PathComparison)) return true;
+    var prefix = parent.EndsWith(Path.DirectorySeparatorChar) ? parent : parent + Path.DirectorySeparatorChar;
+    return child.StartsWith(prefix, PathComparison);
+}
+
+string RealPath(string path, int depth = 0)
+{
+    var full = Path.GetFullPath(path);
+    var current = Path.GetPathRoot(full) ?? "";
+    foreach (var part in full[current.Length..].Split(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries))
+    {
+        current = Path.Combine(current, part);
+        FileSystemInfo info = Directory.Exists(current) ? new DirectoryInfo(current) : new FileInfo(current);
+        if (info.LinkTarget is { } target)
+        {
+            if (depth >= 40) throw new IOException($"Too many levels of symbolic links: {path}");
+            current = RealPath(Path.Combine(Path.GetDirectoryName(current)!, target), depth + 1);
+        }
+    }
+    return current;
+}
+
+// A bare "git" runs a git file from the current directory before PATH, and the
+// current directory is the repository being inspected. Only accept git from
+// fully qualified PATH entries, outside that repository, and run it by path.
+string? FindGit()
+{
+    if (gitPath != null) return gitPath;
+    var windows = OperatingSystem.IsWindows();
+    var repoDir = NormalizePath(Environment.CurrentDirectory);
+    foreach (var rawEntry in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator))
+    {
+        var entry = windows ? rawEntry.Trim().Trim('"') : rawEntry;
+        if (entry.Length == 0 || !Path.IsPathFullyQualified(entry)) continue;
+        try
+        {
+            var entryDir = NormalizePath(entry);
+            var candidate = Path.Combine(entryDir, windows ? "git.exe" : "git");
+            if (!File.Exists(candidate)) continue;
+            if (!windows && (File.GetUnixFileMode(candidate) & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) == 0) continue;
+            var resolved = NormalizePath(candidate);
+            if (IsInsideDirectory(resolved, repoDir)) continue;
+            gitPath = resolved;
+            return gitPath;
+        }
+        catch (Exception)
+        {
+            // Skip PATH entries that cannot be read
+        }
+    }
+    return null;
+}
+
+ProcessStartInfo GitStartInfo(string git, params string[] args)
+{
+    var info = new ProcessStartInfo { FileName = git, UseShellExecute = false, CreateNoWindow = true };
+    foreach (var arg in args) info.ArgumentList.Add(arg);
+    return info;
+}
+
 bool IsGitRepo()
 {
     try
     {
-        Process.Start(new ProcessStartInfo
-        {
-            FileName = "git",
-            Arguments = "rev-parse --git-dir",
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true
-        })?.WaitForExit();
-        return true;
+        var git = FindGit();
+        if (git == null) return false;
+        var startInfo = GitStartInfo(git, "rev-parse", "--git-dir");
+        startInfo.RedirectStandardOutput = true;
+        startInfo.RedirectStandardError = true;
+        var proc = Process.Start(startInfo);
+        proc?.WaitForExit();
+        return proc?.ExitCode == 0;
     }
     catch
     {
@@ -67,14 +156,11 @@ string? GetGitHubRemote()
 {
     try
     {
-        var proc = Process.Start(new ProcessStartInfo
-        {
-            FileName = "git",
-            Arguments = "remote get-url origin",
-            RedirectStandardOutput = true,
-            UseShellExecute = false,
-            CreateNoWindow = true
-        });
+        var git = FindGit();
+        if (git == null) return null;
+        var startInfo = GitStartInfo(git, "remote", "get-url", "origin");
+        startInfo.RedirectStandardOutput = true;
+        var proc = Process.Start(startInfo);
 
         var remoteUrl = proc?.StandardOutput.ReadToEnd().Trim();
         proc?.WaitForExit();
