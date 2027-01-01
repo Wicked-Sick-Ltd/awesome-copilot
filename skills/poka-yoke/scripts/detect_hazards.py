@@ -325,16 +325,50 @@ SKIP_DIRS = {
 }
 
 
-def git(*args: str, cwd: Path) -> str:
+def resolve_git(repo: Path) -> str | None:
+    """Absolute path to git from an absolute PATH entry outside the scanned repository.
+
+    The repository under review is untrusted and is usually the current directory. A bare
+    "git" lets Windows run a git.exe planted there before searching PATH, and a relative or
+    in-repo PATH entry does the same anywhere, so git is resolved here and run by path.
+    """
+    repo = repo.resolve()
+    names = ("git.exe",) if os.name == "nt" else ("git",)
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        entry = entry.strip().strip('"')
+        if not entry or not os.path.isabs(entry):
+            continue
+        try:
+            if Path(entry).resolve().is_relative_to(repo):
+                continue
+        except OSError:
+            continue
+        for name in names:
+            candidate = Path(entry) / name
+            if not candidate.is_file() or not os.access(candidate, os.X_OK):
+                continue
+            if candidate.resolve().is_relative_to(repo):
+                continue
+            return str(candidate)
+    return None
+
+
+def git(git_exe: str, *args: str, cwd: Path) -> str:
     try:
-        r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=30)
+        r = subprocess.run([git_exe, *args], cwd=cwd, capture_output=True, text=True, timeout=30)
         return r.stdout if r.returncode == 0 else ""
-    except (subprocess.SubprocessError, FileNotFoundError):
+    except (subprocess.SubprocessError, OSError):
         return ""
 
 
 def changed_files_and_lines(cwd: Path, mode: str, since: str | None):
     """Return {path: set(changed_line_numbers)}. Empty set means 'whole file'."""
+    if mode == "since" and (not since or since.startswith("-")):
+        raise ValueError(f"--since must be a git revision, not an option: {since!r}")
+    git_exe = resolve_git(cwd)
+    if git_exe is None:
+        print(f"git was not found on PATH outside {cwd}; cannot read changes.", file=sys.stderr)
+        return {}
     if mode == "staged":
         diff_args = ["diff", "--cached", "-U0"]
     elif mode == "since":
@@ -342,10 +376,10 @@ def changed_files_and_lines(cwd: Path, mode: str, since: str | None):
     else:
         diff_args = ["diff", "HEAD", "-U0"]
 
-    raw = git(*diff_args, cwd=cwd)
+    raw = git(git_exe, *diff_args, cwd=cwd)
     if not raw.strip() and mode == "diff":
         # Clean tree, fall back to recent commits, which is what the user usually means.
-        raw = git("diff", "HEAD~5..HEAD", "-U0", cwd=cwd)
+        raw = git(git_exe, "diff", "HEAD~5..HEAD", "-U0", cwd=cwd)
 
     result: dict[str, set[int]] = {}
     current = None
@@ -534,7 +568,10 @@ def main() -> int:
         scope = {"staged": "staged changes",
                  "since": f"changes since {args.since}",
                  "diff": "uncommitted changes"}[mode]
-        changed = changed_files_and_lines(repo, mode, args.since)
+        try:
+            changed = changed_files_and_lines(repo, mode, args.since)
+        except ValueError as e:
+            ap.error(str(e))
         if not changed:
             msg = ("No changed files found. The tree may be clean and have no recent commits, "
                    "or this may not be a git repository.\nUse --paths to scan explicitly, "
