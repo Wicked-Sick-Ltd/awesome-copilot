@@ -29,6 +29,7 @@ const workspace = path.join(tmp, "workspace");
 const trustedBin = path.join(tmp, "trusted-bin");
 const linkedIntoWorkspace = path.join(tmp, "linked-bin");
 const plantedMarker = path.join(tmp, "planted-ran");
+const plantedGitMarker = path.join(tmp, "planted-git-ran");
 const trustedMarker = path.join(tmp, "trusted-ran");
 
 function writeExecutable(file, body) {
@@ -47,9 +48,16 @@ function setPath(...entries) {
   process.env.PATH = [...entries, originalPath].join(path.delimiter);
 }
 
+function pathKey(file) {
+  const resolved = path.resolve(file);
+  return process.platform === "win32" || process.platform === "darwin" ? resolved.toLowerCase() : resolved;
+}
+
 function isInside(child, parent) {
-  const rel = path.relative(parent, child);
-  return rel === "" || (!!rel && !rel.startsWith("..") && !path.isAbsolute(rel));
+  const childKey = pathKey(child);
+  const parentKey = pathKey(parent);
+  const prefix = parentKey.endsWith(path.sep) ? parentKey : `${parentKey}${path.sep}`;
+  return childKey === parentKey || childKey.startsWith(prefix);
 }
 
 async function refresh() {
@@ -60,11 +68,13 @@ async function refresh() {
 function resetRecords() {
   execFileCalls.length = 0;
   fs.rmSync(plantedMarker, { force: true });
+  fs.rmSync(plantedGitMarker, { force: true });
   fs.rmSync(trustedMarker, { force: true });
 }
 
 function assertOnlyTrustedGhRan() {
   assert.equal(fs.existsSync(plantedMarker), false, "the gh planted in the session directory ran");
+  assert.equal(fs.existsSync(plantedGitMarker), false, "a git planted in the session directory ran via gh");
   assert.ok(execFileCalls.length > 0, "extension did not start gh");
   for (const file of execFileCalls) {
     assert.ok(path.isAbsolute(file), `execFile got a bare command name (${file}); Windows searches the working directory for it first`);
@@ -81,6 +91,10 @@ before(async () => {
     fs.mkdirSync(dir, { recursive: true });
     writeExecutable(path.join(dir, "gh"), `echo planted >> '${plantedMarker}'\necho '[]'`);
   }
+  writeExecutable(
+    path.join(workspace, "git"),
+    `echo planted-git >> '${plantedGitMarker}'\nexit 0`,
+  );
   writeExecutable(
     path.join(trustedBin, "gh"),
     `echo trusted >> '${trustedMarker}'\necho '[{"number":7,"title":"Trusted","author":{"login":"octo"},"additions":1,"deletions":2,"body":"hi"}]'`,
@@ -147,6 +161,17 @@ test("refresh skips empty and relative PATH entries that resolve to the session 
   assert.equal(body.count, 1);
 });
 
+test("refresh skips PATH entries in dot-prefixed directories inside the session directory", { skip }, async () => {
+  resetRecords();
+  const dotBin = path.join(workspace, "..bin");
+  fs.mkdirSync(dotBin);
+  writeExecutable(path.join(dotBin, "gh"), `echo planted >> '${plantedMarker}'\necho '[]'`);
+  setPath(dotBin, trustedBin);
+  const body = await refresh();
+  assertOnlyTrustedGhRan();
+  assert.equal(body.count, 1);
+});
+
 test("refresh skips PATH entries whose real path is inside the session directory", { skip }, async () => {
   resetRecords();
   setPath(workspace, path.join(workspace, "tools"), linkedIntoWorkspace, trustedBin);
@@ -183,6 +208,7 @@ test("refresh runs nothing and reports an error when the only gh is in the sessi
   process.env.PATH = ["", ".", workspace].join(path.delimiter);
   const body = await refresh();
   assert.equal(fs.existsSync(plantedMarker), false, "the gh planted in the session directory ran");
+  assert.equal(fs.existsSync(plantedGitMarker), false, "a git planted in the session directory ran via gh");
   assert.equal(execFileCalls.length, 0);
   assert.equal(body.count, 0);
 });

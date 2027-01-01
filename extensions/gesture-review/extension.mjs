@@ -43,15 +43,36 @@ function shortDescription(body) {
 
 function realpathOrNull(p) {
 	try {
-		return fs.realpathSync(p);
+		const native = fs.realpathSync.native;
+		return native ? native(p) : fs.realpathSync(p);
 	} catch {
 		return null;
 	}
 }
 
+function pathKey(file) {
+	const resolved = path.resolve(file);
+	return process.platform === "win32" || process.platform === "darwin" ? resolved.toLowerCase() : resolved;
+}
+
 function isInsideDir(child, parent) {
-	const rel = path.relative(parent, child);
-	return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+	const childKey = pathKey(child);
+	const parentKey = pathKey(parent);
+	const prefix = parentKey.endsWith(path.sep) ? parentKey : `${parentKey}${path.sep}`;
+	return childKey === parentKey || childKey.startsWith(prefix);
+}
+
+function sanitizePathForSpawn(workspace) {
+	const safe = [];
+	for (const rawDir of (process.env.PATH || "").split(path.delimiter)) {
+		const dir =
+			process.platform === "win32" ? rawDir.replace(/^"(.*)"$/, "$1").trim() : rawDir;
+		if (!dir || !path.isAbsolute(dir)) continue;
+		const realDir = realpathOrNull(dir);
+		if (!realDir || isInsideDir(realDir, workspace)) continue;
+		safe.push(realDir);
+	}
+	return safe.join(path.delimiter);
 }
 
 // The session directory is usually a repository the user did not write.
@@ -68,7 +89,7 @@ function resolveTrustedGh(repoCwd) {
 		const realDir = realpathOrNull(dir);
 		if (!realDir || isInsideDir(realDir, workspace)) continue;
 		for (const name of names) {
-			const real = realpathOrNull(path.join(dir, name));
+			const real = realpathOrNull(path.join(realDir, name));
 			if (!real || isInsideDir(real, workspace)) continue;
 			try {
 				if (!fs.statSync(real).isFile()) continue;
@@ -96,11 +117,13 @@ function loadOpenPRs() {
 	if (loadPRsPromise) return loadPRsPromise;
 
 	const repoCwd = process.cwd();
+	const workspace = realpathOrNull(repoCwd) || path.resolve(repoCwd);
 	const ghPath = resolveTrustedGh(repoCwd);
 	if (!ghPath) {
 		failLoad("GitHub CLI (gh) was not found on PATH outside the session directory.");
 		return Promise.resolve(false);
 	}
+	const spawnEnv = { ...process.env, PATH: sanitizePathForSpawn(workspace) };
 
 	loadPRsPromise = new Promise((resolve) => {
 		execFile(
@@ -115,7 +138,7 @@ function loadOpenPRs() {
 				"--json",
 				"number,title,author,additions,deletions,body",
 			],
-			{ cwd: repoCwd, maxBuffer: 1024 * 1024 },
+			{ cwd: repoCwd, env: spawnEnv, maxBuffer: 1024 * 1024 },
 			(err, stdout) => {
 				loadPRsPromise = null;
 				if (err) {
