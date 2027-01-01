@@ -89,6 +89,41 @@ class DetectHazardsGitTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["files_scanned"], 1)
 
+    def test_subdirectory_scan_does_not_run_git_planted_in_the_checkout(self):
+        # --repo and the default . may be a subdirectory. Git accepts that as its
+        # working directory, but an absolute PATH entry at the checkout root, or
+        # node_modules/.bin exported from it, is outside that subdirectory.
+        sub = self.repo / "pkg"
+        sub.mkdir()
+        self.plant_git(self.repo)
+        bindir = self.repo / "node_modules" / ".bin"
+        self.plant_git(bindir)
+        module = load_module()
+        calls = []
+        real_run = subprocess.run
+
+        def spy(cmd, *args, **kwargs):
+            calls.append(cmd)
+            return real_run(cmd, *args, **kwargs)
+
+        path = os.pathsep.join([
+            str(self.repo.resolve()),
+            str(bindir.resolve()),
+            os.environ.get("PATH", ""),
+        ])
+        with unittest.mock.patch.dict(os.environ, {"PATH": path}):
+            with unittest.mock.patch.object(module.subprocess, "run", side_effect=spy):
+                changed = module.changed_files_and_lines(sub.resolve(), "diff", None)
+
+        self.assertFalse(self.marker.exists(), "planted git elsewhere in the checkout was executed")
+        self.assertIn("app.py", changed)
+        self.assertTrue(calls)
+        checkout = self.repo.resolve()
+        for cmd in calls:
+            exe = pathlib.Path(cmd[0])
+            self.assertTrue(exe.is_absolute(), f"git launched by bare name: {cmd[0]!r}")
+            self.assertFalse(exe.resolve().is_relative_to(checkout), cmd[0])
+
     def test_git_is_launched_by_absolute_path_outside_repo(self):
         self.plant_git(self.repo)
         module = load_module()

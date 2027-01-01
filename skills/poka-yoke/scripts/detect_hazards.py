@@ -325,14 +325,39 @@ SKIP_DIRS = {
 }
 
 
+def checkout_root(start: Path) -> Path:
+    """Work tree containing start, or start when no .git entry sits above it.
+
+    --repo defaults to ., and a scan is often started in a subdirectory. Git accepts
+    that as a working directory, but the untrusted boundary is the checkout: a git
+    planted at the work tree root, or in a PATH directory such as node_modules/.bin
+    exported from it, is still inside the repository under review.
+    """
+    current = start.resolve()
+    boundary = current
+    while True:
+        git_entry = current / ".git"
+        try:
+            if git_entry.is_dir() or git_entry.is_file():
+                return current
+        except OSError:
+            pass
+        parent = current.parent
+        if parent == current:
+            return boundary
+        current = parent
+
+
 def resolve_git(repo: Path) -> str | None:
-    """Absolute path to git from an absolute PATH entry outside the scanned repository.
+    """Absolute path to git from an absolute PATH entry outside the checkout.
 
     The repository under review is untrusted and is usually the current directory. A bare
     "git" lets Windows run a git.exe planted there before searching PATH, and a relative or
-    in-repo PATH entry does the same anywhere, so git is resolved here and run by path.
+    in-repo PATH entry does the same anywhere. The scan directory may be a subdirectory, so
+    candidates anywhere in the checkout are rejected, not only those under that directory.
+    Git is resolved here and run by path.
     """
-    repo = repo.resolve()
+    repo = checkout_root(repo)
     names = ("git.exe",) if os.name == "nt" else ("git",)
     for entry in os.environ.get("PATH", "").split(os.pathsep):
         entry = entry.strip().strip('"')
