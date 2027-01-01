@@ -39,6 +39,7 @@ python pr_visualization.py --repo github/copilot-sdk
 #!/usr/bin/env python3
 
 import asyncio
+import functools
 import subprocess
 import sys
 import os
@@ -55,10 +56,48 @@ from copilot import (
 # Git & GitHub Detection
 # ============================================================================
 
+def _is_fully_qualified(entry):
+    if os.name == "nt":
+        drive, rest = os.path.splitdrive(entry)
+        return bool(drive) and rest[:1] in ("\\", "/")
+    return os.path.isabs(entry)
+
+def _is_inside(path, directory):
+    try:
+        common = os.path.commonpath([path, directory])
+    except ValueError:
+        return False
+    return os.path.normcase(common) == os.path.normcase(directory)
+
+@functools.cache
+def find_git():
+    # A bare "git" on Windows runs git.exe from the current directory before
+    # PATH, and the current directory is the repository being inspected. Only
+    # accept git from fully qualified PATH entries, outside that repository,
+    # and run it by path.
+    repo_dir = os.path.realpath(os.getcwd())
+    name = "git.exe" if os.name == "nt" else "git"
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if os.name == "nt":
+            entry = entry.strip().strip('"')
+        if not _is_fully_qualified(entry):
+            continue
+        candidate = os.path.join(entry, name)
+        if not (os.path.isfile(candidate) and os.access(candidate, os.X_OK)):
+            continue
+        resolved = os.path.realpath(candidate)
+        if _is_inside(resolved, repo_dir):
+            continue
+        return resolved
+    return None
+
 def is_git_repo():
+    git = find_git()
+    if not git:
+        return False
     try:
         subprocess.run(
-            ["git", "rev-parse", "--git-dir"],
+            [git, "rev-parse", "--git-dir"],
             check=True,
             capture_output=True
         )
@@ -67,9 +106,12 @@ def is_git_repo():
         return False
 
 def get_github_remote():
+    git = find_git()
+    if not git:
+        return None
     try:
         result = subprocess.run(
-            ["git", "remote", "get-url", "origin"],
+            [git, "remote", "get-url", "origin"],
             check=True,
             capture_output=True,
             text=True

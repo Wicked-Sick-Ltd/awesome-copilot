@@ -9,19 +9,74 @@ using GitHub.Copilot;
 // Git & GitHub Detection
 // ============================================================================
 
+string? gitPath = null;
+
+string RealPath(string path, int depth = 0)
+{
+    var full = Path.GetFullPath(path);
+    var current = Path.GetPathRoot(full) ?? "";
+    foreach (var part in full[current.Length..].Split(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries))
+    {
+        current = Path.Combine(current, part);
+        FileSystemInfo info = Directory.Exists(current) ? new DirectoryInfo(current) : new FileInfo(current);
+        if (info.LinkTarget is { } target)
+        {
+            if (depth >= 40) throw new IOException($"Too many levels of symbolic links: {path}");
+            current = RealPath(Path.Combine(Path.GetDirectoryName(current)!, target), depth + 1);
+        }
+    }
+    return current;
+}
+
+// A bare "git" runs a git file from the current directory before PATH, and the
+// current directory is the repository being inspected. Only accept git from
+// fully qualified PATH entries, outside that repository, and run it by path.
+string? FindGit()
+{
+    if (gitPath != null) return gitPath;
+    var windows = OperatingSystem.IsWindows();
+    var repoDir = RealPath(Environment.CurrentDirectory);
+    foreach (var rawEntry in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator))
+    {
+        var entry = windows ? rawEntry.Trim().Trim('"') : rawEntry;
+        if (entry.Length == 0 || !Path.IsPathFullyQualified(entry)) continue;
+        try
+        {
+            var candidate = Path.Combine(entry, windows ? "git.exe" : "git");
+            if (!File.Exists(candidate)) continue;
+            if (!windows && (File.GetUnixFileMode(candidate) & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) == 0) continue;
+            var resolved = RealPath(candidate);
+            var relative = Path.GetRelativePath(repoDir, resolved);
+            var insideRepo = relative == "." || (!Path.IsPathRooted(relative) && relative != ".." && !relative.StartsWith(".." + Path.DirectorySeparatorChar));
+            if (insideRepo) continue;
+            gitPath = resolved;
+            return gitPath;
+        }
+        catch (Exception)
+        {
+            // Skip PATH entries that cannot be read
+        }
+    }
+    return null;
+}
+
+ProcessStartInfo GitStartInfo(string git, params string[] args)
+{
+    var info = new ProcessStartInfo { FileName = git, UseShellExecute = false, CreateNoWindow = true };
+    foreach (var arg in args) info.ArgumentList.Add(arg);
+    return info;
+}
+
 bool IsGitRepo()
 {
     try
     {
-        var proc = Process.Start(new ProcessStartInfo
-        {
-            FileName = "git",
-            Arguments = "rev-parse --git-dir",
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true
-        });
+        var git = FindGit();
+        if (git == null) return false;
+        var startInfo = GitStartInfo(git, "rev-parse", "--git-dir");
+        startInfo.RedirectStandardOutput = true;
+        startInfo.RedirectStandardError = true;
+        var proc = Process.Start(startInfo);
         proc?.WaitForExit();
         return proc?.ExitCode == 0;
     }
@@ -35,14 +90,11 @@ string? GetGitHubRemote()
 {
     try
     {
-        var proc = Process.Start(new ProcessStartInfo
-        {
-            FileName = "git",
-            Arguments = "remote get-url origin",
-            RedirectStandardOutput = true,
-            UseShellExecute = false,
-            CreateNoWindow = true
-        });
+        var git = FindGit();
+        if (git == null) return null;
+        var startInfo = GitStartInfo(git, "remote", "get-url", "origin");
+        startInfo.RedirectStandardOutput = true;
+        var proc = Process.Start(startInfo);
 
         var remoteUrl = proc?.StandardOutput.ReadToEnd().Trim();
         proc?.WaitForExit();
